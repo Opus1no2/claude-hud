@@ -33,3 +33,24 @@ test('the strip, spinner and backdrop draw', async $ => {
     await ui.unmount()
   }
 })
+
+test('headings become section bars and code blocks get a frame', async $ => {
+  const reply = await $.ui.mount({ ...T, component: 'AssistantMessage', props: { text: '## Status report\n\nAll good.', isFirstOfReply: true } })
+  expect(await reply.find({ type: 'Markdown' })).toBeDefined()
+  await reply.unmount()
+  const code = await $.ui.mount({ ...T, component: 'CodeBlock', props: { language: 'ts', source: 'const a = 1\nconst b = 2\n', isClosed: true } })
+  expect(await code.find({ type: 'Code' })).toBeDefined()
+  await code.unmount()
+})
+
+test('the desktop draws the scene and a vector gauge', async $ => {
+  const sky = await $.ui.mount({ plugin: 'hud', surface: 'desktop', component: 'Backdrop', props: { scene: 'sys-hud' } } as never)
+  expect(await sky.find({ type: 'Svg' })).toBeDefined()
+  await sky.unmount()
+  const pane = await $.ui.mount({
+    plugin: 'hud', surface: 'desktop', component: 'Pane', requestId: 'hud',
+    props: { title: 'SYS.HUD', isFocused: false, bodyColumns: 48, placement: 'dock' } as never,
+  })
+  expect(await pane.find({ type: 'Svg' })).toBeDefined()
+  await pane.unmount()
+})

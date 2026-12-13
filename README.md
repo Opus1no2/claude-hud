@@ -7,6 +7,17 @@ A Claude Code mod that turns the terminal into a sci-fi heads-up display:
 - **HUD tables**: markdown tables in Claude's replies are drawn in a teal frame that pulses, with an amber scan highlight.
 - **Spinner**: a teal word with an amber shine sweeping across it.
 - **Backdrop**: a dot grid, corner brackets and a drifting scan line in empty space (fullscreen layout only).
+- **Transcript**: tool calls get a `[ OK ]` / `[ERR ]` status column with durations, code blocks get a labeled frame, and headings become `▌ SECTION ─── ◣` bars.
+
+In the Claude Code desktop app (Code tab):
+
+- **Theme**: a dark teal console palette with amber accents.
+- **Animated backdrop**: grid, radar sweep, readout bars, signal trace and a slow scan line behind frosted-glass panels (still under reduced motion).
+- **Message cards**: prompts and replies in dark panels with corner brackets and a soft glow.
+- **Sound** (off until you press the speaker in the session's title bar): a low console hum and short cues.
+- **`/hud` panel** with a vector gauge.
+
+The mod sets this look each time a session starts, replacing your chosen desktop theme while it is installed.
 
 Best in a truecolor terminal (Windows Terminal, iTerm2, kitty, Ghostty, WezTerm) at 144+ columns.
 

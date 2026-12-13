@@ -3,6 +3,8 @@ import type { Register, RenderChildren } from 'claude-code'
 
 import type { ToolEntry, Turn } from '../types'
 
+import { COLOR_PROBLEMS, LOOKS, SCENE } from './look'
+
 // ── Clocks ─────────────────────────────────────────────────────────────────
 // `tick` drives text redraws (4/s); rasters are repainted by blit at 30fps
 // without any redraw.
@@ -241,7 +243,11 @@ function paintBars(t: number, cols: number, level: number): string {
 }
 
 // ── Markdown table parsing ─────────────────────────────────────────────────
-type Segment = { kind: 'md'; text: string } | { kind: 'table'; header: string[]; rows: string[][] }
+type Segment =
+  | { kind: 'md'; text: string }
+  | { kind: 'heading'; level: number; text: string }
+  | { kind: 'table'; header: string[]; rows: string[][] }
+const HEADING = /^(#{1,6})\s+(.+?)\s*#*\s*$/
 const SEPARATOR = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/
 const FENCE = /^\s*(```|~~~)/
 
@@ -264,6 +270,12 @@ function segment(text: string): Segment[] {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? ''
     if (FENCE.test(line)) inFence = !inFence
+    const heading = inFence ? null : HEADING.exec(line)
+    if (heading !== null) {
+      flush()
+      out.push({ kind: 'heading', level: heading[1]?.length ?? 1, text: (heading[2] ?? '').replace(/\*\*|`/g, '') })
+      continue
+    }
     const next = lines[i + 1]
     if (inFence || !line.includes('|') || next === undefined || !SEPARATOR.test(next)) {
       md.push(line)
@@ -313,6 +325,26 @@ function targetOf(e: object): string {
 
 const cut = (s: string, n: number) => ([...s].length <= n ? s.padEnd(n) : [...s].slice(0, Math.max(0, n - 1)).join('') + '…')
 
+// Desktop gauge: the same readout as the terminal's, drawn in vector.
+function gaugeSvg(value: number, count: string, isWorking: boolean): string {
+  const ticks = Array.from({ length: 60 }, (_, k) => {
+    const a = (k / 60) * 2 * Math.PI
+    const p = (r: number) => `${(60 + Math.sin(a) * r).toFixed(1)} ${(60 - Math.cos(a) * r).toFixed(1)}`
+    return `M${p(k % 5 === 0 ? 47 : 50)}L${p(54)}`
+  }).join('')
+  const arc = (2 * Math.PI * 40 * value).toFixed(1)
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="132" height="132">
+<style>.sw { transform-origin: 60px 60px; animation: spin ${isWorking ? 2.5 : 7}s linear infinite; } @keyframes spin { to { transform: rotate(360deg); } }</style>
+<path d="${ticks}" stroke="#1b8a90" stroke-width="1.2"/>
+<circle cx="60" cy="60" r="40" fill="none" stroke="#0e4a52" stroke-width="7"/>
+<circle cx="60" cy="60" r="40" fill="none" stroke="#ffa62b" stroke-width="7" stroke-dasharray="${arc} 400" transform="rotate(-90 60 60)"/>
+<circle cx="60" cy="60" r="30" fill="none" stroke="#2de2e6" stroke-opacity="0.5" stroke-dasharray="4 4"/>
+<g class="sw"><path d="M60 60V8" stroke="#5ff7ff" stroke-opacity="0.8" stroke-width="1.5"/></g>
+<text x="60" y="55" text-anchor="middle" fill="#1b8a90" font-size="9" font-family="monospace">TOOLS</text>
+<text x="60" y="74" text-anchor="middle" fill="${isWorking ? '#ffa62b' : '#5ff7ff'}" font-size="20" font-family="monospace" font-weight="bold">${count}</text>
+</svg>`
+}
+
 export const register: Register = on => {
   // Transparent: the terminal's own background shows through the panel.
   const paneLook = { id: PANE, title: 'SYS.HUD', backgroundColor: 'transparent' }
@@ -328,6 +360,18 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await update($, sessionAtom, v => (v === 0 ? Date.now() : v))
     await $.command.register({ name: 'hud', description: 'Open the SYS.HUD telemetry panel' })
+
+    // Desktop and mobile look: try the full look, then lesser ones a build refuses less of.
+    const unpainted = COLOR_PROBLEMS.find(line => line.startsWith("Desktop won't paint"))
+    if (unpainted !== undefined) $.ui.log(`hud: ${unpainted}`)
+    for (const look of LOOKS) {
+      try {
+        await $.theme.set(look)
+        break
+      } catch (error) {
+        $.ui.log(`hud: theme part refused: ${String(error)}`)
+      }
+    }
     void $.ui.open(paneLook)
 
     $.clock.every(TICK_MS, () => {
@@ -391,8 +435,64 @@ export const register: Register = on => {
   // ── The HUD panel ────────────────────────────────────────────────────────
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     if (e.surface !== 'terminal') {
-      const { Text } = $.ui.resolve(e)
-      return <Text>SYS.HUD draws in the terminal.</Text>
+      const tools = await read($, toolsAtom)
+      const isWorking = await read($, workingAtom)
+      const turn = await read($, turnAtom)
+      const done = tools.filter(x => x.state !== 'RUN')
+      const errors = done.filter(x => x.state === 'ERR').length
+      const okRatio = done.length === 0 ? 0 : (done.length - errors) / done.length
+      const turnMs = turn.startedAt === null ? 0 : (turn.endedAt ?? Date.now()) - turn.startedAt
+      const count = String(tools.length).padStart(2, '0')
+      const readouts = [
+        ['STATUS', isWorking ? '● ACTIVE' : '◆ STANDBY', isWorking ? C.amber : C.cyan],
+        ['INTEGRITY', done.length === 0 ? '--.-%' : `${(okRatio * 100).toFixed(1)}%`, errors > 0 ? C.amber : C.cyan],
+        ['FAULTS', String(errors).padStart(2, '0'), errors > 0 ? C.red : C.tealDim],
+        ['TURN', `T+${span(turnMs)}`, C.white],
+      ] as const
+      const table = tools.slice(-12).map((x, i, all) => {
+        const isNewest = i === all.length - 1
+        return { x, isNewest, color: x.state === 'ERR' ? C.red : x.state === 'RUN' ? C.amber : C.teal }
+      })
+      if (e.surface === 'desktop') {
+        const { Box, Text, Svg } = $.ui.resolve(e)
+        return (
+          <Box flexDirection="column" gap={1}>
+            <Text color={C.cyan} bold>◢ CLAUDE // SYS.HUD ◣</Text>
+            <Box flexDirection="row" gap={2}>
+              <Svg source={gaugeSvg(okRatio, count, isWorking)} alt={`${count} tool calls, ${(okRatio * 100).toFixed(0)}% succeeded`} isInteractive />
+              <Box flexDirection="column">
+                {readouts.map(([label, value, color]) => (
+                  <Box flexDirection="column">
+                    <Text color={C.tealDim}>{label}</Text>
+                    <Text color={color} bold>{value}</Text>
+                  </Box>
+                ))}
+              </Box>
+            </Box>
+            <Text color={C.teal} bold>▌SIGNAL PROCESSING</Text>
+            {table.length === 0 && <Text color={C.tealDim}>awaiting telemetry…</Text>}
+            {table.map(({ x, isNewest, color }) => (
+              <Box flexDirection="row" gap={1}>
+                <Text color={isNewest ? C.amber : C.rowA} bold={isNewest}>{x.tool}</Text>
+                <Text color={C.rowB}>{cut(x.target, 28).trimEnd()}</Text>
+                <Text color={C.tealDim}>{x.ms === null ? '…' : `${x.ms}ms`}</Text>
+                <Text color={color} bold>{x.state}</Text>
+              </Box>
+            ))}
+          </Box>
+        )
+      }
+      const { Box, Text } = $.ui.resolve(e)
+      return (
+        <Box flexDirection="column">
+          <Text bold>SYS.HUD</Text>
+          {readouts.map(([label, value]) => (
+            <Text>
+              {label}: {value}
+            </Text>
+          ))}
+        </Box>
+      )
     }
     const { Box, Text, Raster } = $.ui.resolve(e)
     const tick = await read($, tickAtom)
@@ -551,7 +651,7 @@ export const register: Register = on => {
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
     if (e.surface !== 'terminal' || e.props.isSummary) return next(e)
     const segments = segment(e.props.text)
-    if (!segments.some(s => s.kind === 'table')) return next(e)
+    if (!segments.some(s => s.kind !== 'md')) return next(e)
 
     const { Box, Text, Markdown } = $.ui.resolve(e)
     const tick = e.props.onScreen === null ? 0 : await read($, tickAtom)
@@ -606,10 +706,89 @@ export const register: Register = on => {
       )
     }
 
+    // Section bars: ▌ TITLE ──── ◣ for the top levels, ▸ Title below.
+    const drawHeading = (level: number, text: string) =>
+      level <= 2 ? (
+        <Box flexDirection="row" marginTop={1}>
+          <Text color={C.amber} bold>▌ </Text>
+          <Text color={C.cyan} bold>{text.toUpperCase()} </Text>
+          <Text color={C.tealDeep}>{'─'.repeat(Math.max(2, Math.min(48, (e.viewport?.columns ?? 100) - text.length - 12)))}</Text>
+          <Text color={C.amber}> ◣</Text>
+        </Box>
+      ) : (
+        <Box flexDirection="row" marginTop={1}>
+          <Text color={C.amber}>▸ </Text>
+          <Text color={C.teal} bold>{text}</Text>
+        </Box>
+      )
+
     let tableIndex = 0
     return (
       <Box flexDirection="column">
-        {segments.map(seg => (seg.kind === 'md' ? <Markdown text={seg.text} /> : drawTable(seg, tableIndex++)))}
+        {segments.map(seg =>
+          seg.kind === 'md' ? (
+            <Markdown text={seg.text} />
+          ) : seg.kind === 'heading' ? (
+            drawHeading(seg.level, seg.text)
+          ) : (
+            drawTable(seg, tableIndex++)
+          ),
+        )}
+      </Box>
+    )
+  })
+
+  // ── Desktop backdrop scene ───────────────────────────────────────────────
+  on('ui.render', { component: 'Backdrop' }, ($, e, next) => {
+    if (e.surface !== 'desktop' && e.surface !== 'mobile') return next(e)
+    if (e.props.scene !== 'sys-hud') return next(e)
+    const { Svg } = $.ui.resolve(e)
+    return <Svg source={SCENE} alt="A dark teal HUD grid with a radar sweep, readout bars and a slow scan line" isInteractive />
+  })
+
+  // ── Tool rows: a status tag and duration beside each call ────────────────
+  on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
+    if (e.surface !== 'terminal') return next(e)
+    const row = await next(e)
+    const tools = await read($, toolsAtom)
+    const call = tools.find(x => x.id === e.props.tool_use_id)
+    if (call === undefined) return row
+    const { Box, Text } = $.ui.resolve(e)
+    const [tag, color] =
+      call.state === 'ERR' ? ['[ERR ]', C.red] : call.state === 'RUN' ? ['[ ·· ]', C.amber] : ['[ OK ]', C.teal]
+    const ms = call.ms === null ? '' : call.ms >= 1000 ? `${(call.ms / 1000).toFixed(1)}s` : `${call.ms}ms`
+    return (
+      <Box flexDirection="row">
+        <Box flexDirection="column" width={7} flexShrink={0}>
+          <Text color={color} bold>{tag}</Text>
+          {ms !== '' && <Text color={C.tealDim}>{ms.padStart(6)}</Text>}
+        </Box>
+        <Box flexDirection="column" flexGrow={1}>
+          {row}
+        </Box>
+      </Box>
+    )
+  })
+
+  // ── Code blocks: a labeled frame ─────────────────────────────────────────
+  on('ui.render', { component: 'CodeBlock' }, ($, e, next) => {
+    if (e.surface !== 'terminal' || !e.props.isClosed) return next(e)
+    const { Box, Text, Code } = $.ui.resolve(e)
+    const source = e.props.source.replace(/\n$/, '')
+    const lines = source === '' ? 0 : source.split('\n').length
+    const lang = e.props.language === '' ? 'TEXT' : e.props.language.toUpperCase()
+    return (
+      <Box flexDirection="column">
+        <Box flexDirection="row">
+          <Text color={C.amber}>▌</Text>
+          <Text color={C.teal} bold>CODE </Text>
+          <Text color={C.tealDim}>// {lang} · {lines} LN </Text>
+          <Text color={C.tealDeep}>{'─'.repeat(20)}</Text>
+          <Text color={C.amber}> ◣</Text>
+        </Box>
+        <Box borderStyle="single" borderColor={C.tealDeep} paddingX={1}>
+          <Code source={source} language={e.props.language === '' ? undefined : e.props.language} />
+        </Box>
       </Box>
     )
   })
