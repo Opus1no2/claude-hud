@@ -23,7 +23,6 @@ const C = {
   tealDim: '#1b8a90',
   tealDeep: '#0e4a52',
   grid: '#0c2c31',
-  panel: '#07191c',
   amber: '#ffa62b',
   amberDim: '#7a4a10',
   magenta: '#ff3fd2',
@@ -251,6 +250,9 @@ function targetOf(e: object): string {
 const cut = (s: string, n: number) => ([...s].length <= n ? s.padEnd(n) : [...s].slice(0, Math.max(0, n - 1)).join('') + '…')
 
 export const register: Register = on => {
+  // Transparent: the terminal's own background shows through the panel.
+  const paneLook = { id: PANE, title: 'SYS.HUD', backgroundColor: 'transparent' }
+
   // Rasters drawn this load, repainted by the frame loop until one is unmounted.
   const live = new Map<string, { requestId: string; key: string; paint: (t: number) => string }>()
   let level = 0.2
@@ -261,7 +263,7 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await update($, sessionAtom, v => (v === 0 ? Date.now() : v))
     await $.command.register({ name: 'hud', description: 'Open the SYS.HUD telemetry panel' })
-    void $.ui.open({ id: PANE, title: 'SYS.HUD' })
+    void $.ui.open(paneLook)
 
     $.clock.every(TICK_MS, () => {
       void update($, tickAtom, n => (n + 1) % 1_000_000)
@@ -286,7 +288,7 @@ export const register: Register = on => {
   })
 
   on('command.run', { command: 'hud' }, async $ => {
-    await $.ui.open({ id: PANE, title: 'SYS.HUD' })
+    await $.ui.open(paneLook)
     return { text: 'SYS.HUD online.' }
   })
 
@@ -523,7 +525,7 @@ export const register: Register = on => {
             <Text color={C.amber}> ◣</Text>
           </Box>
           <Box flexDirection="column" borderStyle="single" borderColor={frame} paddingX={1}>
-            {row(seg.header.map(h => h.toUpperCase()), () => C.cyan, { bold: true, bg: C.panel, sepColor: C.tealDeep })}
+            {row(seg.header.map(h => h.toUpperCase()), () => C.cyan, { bold: true, sepColor: C.tealDeep })}
             <Text color={C.tealDeep}>{'━'.repeat(total)}</Text>
             {seg.rows.map((r, i) =>
               i === scan
