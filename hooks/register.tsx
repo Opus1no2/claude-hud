@@ -4,10 +4,10 @@ import type { Register, RenderChildren } from 'claude-code'
 import type { ToolEntry, Turn } from '../types'
 
 // ── Clocks ─────────────────────────────────────────────────────────────────
-// `tick` drives text redraws (4/s); rasters are repainted by blit at ~15fps
+// `tick` drives text redraws (4/s); rasters are repainted by blit at 30fps
 // without any redraw.
 const TICK_MS = 250
-const FRAME_MS = 66
+const FRAME_MS = 33
 const PANE = 'hud'
 
 const tickAtom = atom({ plugin: 'hud', key: 'tick' } as const, 0)
@@ -75,27 +75,58 @@ function base64(words: Uint32Array): string {
   return out
 }
 
+// Two layers per cell: half-block pixels (two per cell, two colors) for fills,
+// and braille dots (2×4 per cell, one color) for crisp lines. Text wins, then
+// fills, then dots.
+const BRAILLE_BIT = [
+  [0x01, 0x08],
+  [0x02, 0x10],
+  [0x04, 0x20],
+  [0x40, 0x80],
+]
+
 class Pixels {
   px: Int32Array
+  dots: Uint8Array
+  dotColor: Int32Array
   text = new Map<number, [number, number]>()
+  readonly rows: number
   constructor(readonly w: number, readonly h: number) {
+    this.rows = Math.ceil(h / 2)
     this.px = new Int32Array(w * h).fill(-1)
+    this.dots = new Uint8Array(w * this.rows)
+    this.dotColor = new Int32Array(w * this.rows).fill(-1)
   }
+  /** A half-block pixel: x in [0, w), y in [0, h). */
   set(x: number, y: number, color: number) {
     if (x >= 0 && y >= 0 && x < this.w && y < this.h) this.px[y * this.w + x] = color
+  }
+  /** A braille dot: x in [0, 2w), y in [0, 4·rows). The cell takes the last color drawn. */
+  dot(x: number, y: number, color: number) {
+    const xi = Math.round(x)
+    const yi = Math.round(y)
+    if (xi < 0 || yi < 0 || xi >= this.w * 2 || yi >= this.rows * 4) return
+    const cell = (yi >> 2) * this.w + (xi >> 1)
+    this.dots[cell] = (this.dots[cell] ?? 0) | (BRAILLE_BIT[yi & 3]?.[xi & 1] ?? 0)
+    this.dotColor[cell] = color
+  }
+  /** A braille line between two dot positions. */
+  line(x0: number, y0: number, x1: number, y1: number, color: number) {
+    const steps = Math.max(1, Math.ceil(Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0))))
+    for (let i = 0; i <= steps; i++) this.dot(x0 + ((x1 - x0) * i) / steps, y0 + ((y1 - y0) * i) / steps, color)
   }
   label(col: number, row: number, s: string, color: number) {
     ;[...s].forEach((ch, i) => this.text.set(row * this.w + col + i, [ch.codePointAt(0) ?? 32, color]))
   }
   encode(): string {
-    const rows = Math.ceil(this.h / 2)
-    const words = new Uint32Array(this.w * rows * 3)
-    for (let r = 0; r < rows; r++) {
+    const words = new Uint32Array(this.w * this.rows * 3)
+    for (let r = 0; r < this.rows; r++) {
       for (let c = 0; c < this.w; c++) {
         const i = r * this.w + c
         const top = this.px[2 * r * this.w + c] ?? -1
         const bot = 2 * r + 1 < this.h ? (this.px[(2 * r + 1) * this.w + c] ?? -1) : -1
         const over = this.text.get(i)
+        const bits = this.dots[i] ?? 0
         let cp = 0x20
         let fg = DEFAULT
         let bg = DEFAULT
@@ -103,6 +134,7 @@ class Pixels {
         else if (top >= 0 && bot >= 0) [cp, fg, bg] = [0x2580, top, bot]
         else if (top >= 0) [cp, fg] = [0x2580, top]
         else if (bot >= 0) [cp, fg] = [0x2584, bot]
+        else if (bits !== 0) [cp, fg] = [0x2800 + bits, this.dotColor[i] ?? DEFAULT]
         words[i * 3] = cp
         words[i * 3 + 1] = fg
         words[i * 3 + 2] = bg
@@ -112,52 +144,84 @@ class Pixels {
   }
 }
 
-// Radial status gauge: tick ring, value arc, rotating sweep, readout inside.
+// Radial status gauge: braille tick ring lit by a rotating sweep, a filled
+// value arc, a dashed braille inner ring, readout inside.
 const GAUGE_COLS = 22
 const GAUGE_ROWS = 11
 function paintGauge(t: number, value: number, level: number, center: string, label: string): string {
   const p = new Pixels(GAUGE_COLS, GAUGE_ROWS * 2)
+  // Half-block units: one per column, two per row. Dots are twice as fine.
   const cx = GAUGE_COLS / 2
   const cy = GAUGE_ROWS
   const sweep = (t * (0.15 + 0.5 * level)) % 1
+  const lit = (frac: number) => {
+    // How far behind the sweep, as a fading trail.
+    const behind = (sweep - frac + 1) % 1
+    return behind < 0.18 ? 1 - behind / 0.18 : 0
+  }
+
   for (let y = 0; y < p.h; y++) {
     for (let x = 0; x < p.w; x++) {
       const dx = x + 0.5 - cx
       const dy = y + 0.5 - cy
       const d = Math.hypot(dx, dy)
+      if (d < 7 || d >= 9.1) continue
       let frac = Math.atan2(dx, -dy) / (2 * Math.PI)
       if (frac < 0) frac += 1
-      if (d >= 10 && d < 11) {
-        if (Math.floor(frac * 60) % 3 === 0) p.set(x, y, num(C.tealDim))
-      } else if (d >= 7 && d < 9.3) {
-        const near = Math.min(Math.abs(frac - sweep), 1 - Math.abs(frac - sweep))
-        const base = frac <= value ? mix(C.amberDim, C.amber, 0.4 + 0.6 * frac) : C.tealDeep
-        p.set(x, y, num(near < 0.05 ? mix(base, C.white, (1 - near / 0.05) * (0.4 + 0.6 * level)) : base))
-      } else if (d >= 5.3 && d < 5.9 && Math.floor(frac * 8) % 2 === 0) {
-        p.set(x, y, num(mix(C.tealDeep, C.teal, wave(t, 2))))
-      }
+      const base = frac <= value ? mix(C.amberDim, C.amber, 0.4 + 0.6 * frac) : C.tealDeep
+      p.set(x, y, num(mix(base, C.white, lit(frac) * (0.25 + 0.5 * level))))
     }
   }
+
+  // Tick ring: 60 radial ticks, every fifth longer.
+  for (let k = 0; k < 60; k++) {
+    const frac = k / 60
+    const a = frac * 2 * Math.PI
+    const r0 = k % 5 === 0 ? 9.6 : 10.1
+    const r1 = 10.8
+    const glow = lit(frac)
+    const color = num(glow > 0 ? mix(C.teal, C.white, glow * 0.9) : k % 5 === 0 ? C.teal : C.tealDim)
+    p.line(
+      2 * (cx + Math.sin(a) * r0) - 0.5, 2 * (cy - Math.cos(a) * r0) - 0.5,
+      2 * (cx + Math.sin(a) * r1) - 0.5, 2 * (cy - Math.cos(a) * r1) - 0.5,
+      color,
+    )
+  }
+
+  // Dashed inner ring that breathes.
+  const ring = num(mix(C.tealDeep, C.teal, wave(t, 2)))
+  for (let i = 0; i < 160; i++) {
+    const frac = i / 160
+    if (Math.floor(frac * 24 + t * 0.5) % 2 === 1) continue
+    const a = frac * 2 * Math.PI
+    p.dot(2 * (cx + Math.sin(a) * 6) - 0.5, 2 * (cy - Math.cos(a) * 6) - 0.5, ring)
+  }
+
   p.label(Math.floor(cx - label.length / 2), 4, label, num(C.tealDim))
   p.label(Math.floor(cx - center.length / 2), 6, center, num(level > 0.5 ? C.amber : C.cyan))
   return p.encode()
 }
 
-// Oscilloscope: magenta→violet→cyan trace, louder while a turn runs.
+// Oscilloscope in braille: a fine magenta→violet→cyan trace over a dotted
+// baseline, louder while a turn runs.
 function paintWave(t: number, cols: number, rows: number, level: number): string {
   const p = new Pixels(cols, rows * 2)
-  const mid = (p.h - 1) / 2
-  let prev: number | null = null
-  for (let x = 0; x < cols; x++) {
-    const u = cols > 1 ? x / (cols - 1) : 0
+  const W = cols * 2
+  const H = rows * 4
+  const mid = (H - 1) / 2
+  const grid = num(C.grid)
+  for (let x = 0; x < W; x += 4) p.dot(x, mid, grid)
+  let prev: [number, number] | null = null
+  for (let x = 0; x < W; x++) {
+    const u = W > 1 ? x / (W - 1) : 0
     const env = 0.35 + 0.65 * Math.sin(Math.PI * u)
-    const v = 0.55 * Math.sin(x * 0.42 + t * 7) + 0.3 * Math.sin(x * 0.17 - t * 3.3) + 0.15 * Math.sin(x * 1.3 + t * 11)
-    const y = Math.round(mid + v * env * (0.15 + 0.85 * level) * (p.h / 2 - 0.5))
+    const xs = x / 2
+    const v = 0.55 * Math.sin(xs * 0.42 + t * 7) + 0.3 * Math.sin(xs * 0.17 - t * 3.3) + 0.15 * Math.sin(xs * 1.3 + t * 11)
+    const y = mid + v * env * (0.15 + 0.85 * level) * (H / 2 - 0.5)
     const color = num(u < 0.5 ? mix(C.magenta, C.violet, u * 2) : mix(C.violet, C.cyan, (u - 0.5) * 2))
-    if (x % 2 === 0) p.set(x, Math.round(mid), num(C.grid))
-    const from = prev ?? y
-    for (let yy = Math.min(from, y); yy <= Math.max(from, y); yy++) p.set(x, yy, color)
-    prev = y
+    if (prev === null) p.dot(x, y, color)
+    else p.line(prev[0], prev[1], x, y, color)
+    prev = [x, y]
   }
   return p.encode()
 }
@@ -257,7 +321,8 @@ export const register: Register = on => {
   const live = new Map<string, { requestId: string; key: string; paint: (t: number) => string }>()
   let level = 0.2
   let isWorkingNow = false
-  let frame = 0
+  const startedAt = Date.now()
+  let lastFrameAt = startedAt
   let inFlight = false
 
   on('session.start', async ($, e, next) => {
@@ -269,11 +334,15 @@ export const register: Register = on => {
       void update($, tickAtom, n => (n + 1) % 1_000_000)
     })
     $.clock.every(FRAME_MS, () => {
-      frame++
-      level += ((isWorkingNow ? 1 : 0.18) - level) * 0.08
+      // Motion follows the wall clock, so a dropped frame skips ahead
+      // instead of slowing the animation down.
+      const nowMs = Date.now()
+      const dt = Math.min(0.25, (nowMs - lastFrameAt) / 1000)
+      lastFrameAt = nowMs
+      level += ((isWorkingNow ? 1 : 0.18) - level) * (1 - Math.exp(-dt * 2.5))
       if (inFlight || live.size === 0) return
       inFlight = true
-      const t = (frame * FRAME_MS) / 1000
+      const t = (nowMs - startedAt) / 1000
       void Promise.all(
         [...live.entries()].map(([id, r]) =>
           $.ui.blit({ requestId: r.requestId, key: r.key, cells: r.paint(t) }).then(res => {
