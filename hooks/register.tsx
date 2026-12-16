@@ -81,10 +81,6 @@ type SceneName = keyof typeof SCENES
 const isScene = (name: string): name is SceneName => Object.hasOwn(SCENES, name)
 
 // ── Palette ────────────────────────────────────────────────────────────────
-// The HUD panel's ground on the desktop: near-black, the darkest of the horizon's sky.
-const PANE_BG = '#01060a'
-// How far, in cells, the panel's near-black reaches past its body to cover the pane's padding.
-const PANE_BLEED = 4
 const C = {
   cyan: '#5ff7ff',
   teal: '#2de2e6',
@@ -468,7 +464,7 @@ function contextGaugeSvg(pct: number | null, window: number | null, isWorking: b
 
 export const register: Register = on => {
   // Near-black, the darkest of the horizon's sky: the panel's gauges light up against it as the stars do.
-  const paneLook = { id: PANE, title: 'SYS.HUD', backgroundColor: PANE_BG }
+  const paneLook = { id: PANE, title: 'SYS.HUD', backgroundColor: 'transparent' }
 
   // Rasters drawn this load, repainted by the frame loop until one is unmounted.
   const live = new Map<string, { requestId: string; key: string; paint: (t: number) => string }>()
@@ -640,28 +636,10 @@ export const register: Register = on => {
             ? { text: `WARM TO ${clockTime(vitals.cacheExpiresAt)}`, color: C.teal }
             : { text: 'COLD', color: C.tealDim }
         const head = `◢ ${modelName(vitals.model)}${vitals.branch === null ? '' : ` // ${vitals.branch}`}`
-        // The body paints the near-black itself too and fills the pane: a surface may keep its own look under
-        // the pane's backgroundColor, which is a request, not a grant. The desktop scrolls the whole tree, so a
-        // percentage height has nothing to measure against: the body's rows, as the surface reports them, do.
+        // No background of its own: the app paints the pane and pads it, and no plugin reaches that padding, so
+        // a fill here would sit as a dark block inside a grey frame.
         return (
-          <Box
-            flexDirection="column"
-            gap={1}
-            backgroundColor={PANE_BG}
-            width="100%"
-            minHeight={e.props.scroll?.bodyRows ?? "100%"}
-            position="relative"
-          >
-            {/* A bleed: the near-black reaching PANE_BLEED cells past the body on every side, over the pane's own
-                padding to its edges (the pane clips it there). First, so everything after paints over it. */}
-            <Box
-              position="absolute"
-              top={-PANE_BLEED}
-              left={-PANE_BLEED}
-              right={-PANE_BLEED}
-              bottom={-PANE_BLEED}
-              backgroundColor={PANE_BG}
-            />
+          <Box flexDirection="column" gap={1}>
             <Box flexDirection="row" justifyContent="space-between">
               <Text color={C.cyan} bold>{head}</Text>
               <Text color={isWorking ? C.amber : C.tealDim} bold>{`${isWorking ? '● ACTIVE' : '◆ STANDBY'}  T+${span(turnMs)}`}</Text>

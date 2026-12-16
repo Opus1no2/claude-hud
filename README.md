@@ -15,7 +15,7 @@ In the Claude Code desktop app (Code tab):
 - **Animated backdrops**, picked with `/hud-scene <name>`: `horizon` (a grid floor running to a glowing horizon under a drifting violet-and-cyan nebula, with shooting stars streaking down its lanes), `solar`, `margins`, `planet`, `corner` and `constellation`.
 - **Message cards**: prompts and replies in dark panels with corner brackets and a soft glow.
 - **Sound** (off until you press the speaker in the session's title bar): a low console hum and short cues.
-- **`/hud` panel** on a near-black background: a vector gauge, the model and branch, context and usage limits, cost and live agents.
+- **`/hud` panel**: a vector gauge, the model and branch, context and usage limits, cost and live agents.
 
 The mod sets this look each time a session starts, replacing your chosen desktop theme while it is installed.
 

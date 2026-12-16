@@ -1,6 +1,6 @@
 {
   "name": "hud",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "description": "Sci-fi HUD for the terminal: live gauge, waveform and tool telemetry panel, a status strip, HUD-styled tables and a grid backdrop",
   "types": "./types/index.d.ts"
 }
