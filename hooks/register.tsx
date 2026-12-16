@@ -83,6 +83,8 @@ const isScene = (name: string): name is SceneName => Object.hasOwn(SCENES, name)
 // ── Palette ────────────────────────────────────────────────────────────────
 // The HUD panel's ground on the desktop: near-black, the darkest of the horizon's sky.
 const PANE_BG = '#01060a'
+// How far, in cells, the panel's near-black reaches past its body to cover the pane's padding.
+const PANE_BLEED = 4
 const C = {
   cyan: '#5ff7ff',
   teal: '#2de2e6',
@@ -648,7 +650,18 @@ export const register: Register = on => {
             backgroundColor={PANE_BG}
             width="100%"
             minHeight={e.props.scroll?.bodyRows ?? "100%"}
+            position="relative"
           >
+            {/* A bleed: the near-black reaching PANE_BLEED cells past the body on every side, over the pane's own
+                padding to its edges (the pane clips it there). First, so everything after paints over it. */}
+            <Box
+              position="absolute"
+              top={-PANE_BLEED}
+              left={-PANE_BLEED}
+              right={-PANE_BLEED}
+              bottom={-PANE_BLEED}
+              backgroundColor={PANE_BG}
+            />
             <Box flexDirection="row" justifyContent="space-between">
               <Text color={C.cyan} bold>{head}</Text>
               <Text color={isWorking ? C.amber : C.tealDim} bold>{`${isWorking ? '● ACTIVE' : '◆ STANDBY'}  T+${span(turnMs)}`}</Text>
