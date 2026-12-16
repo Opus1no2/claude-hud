@@ -106,9 +106,9 @@ export const HUD_SOUND: ThemeSound = {
   },
 }
 
-// The app's panels (the side panes among them) frost over the backdrop with this glass: near-black and mostly
-// opaque, the same #01060a the HUD panel paints, so a pane's frame matches what it holds.
-const BACKDROP = { scene: 'sys-hud', glass: { blur: 0, tint: '#01060a', opacity: 0.88 } } as const
+// The app's panels frost over the backdrop with this glass, the conversation's column among them: kept light, so
+// the scene shows behind the chat. (It also frames side panes, the HUD's included; darkening it darkens the chat.)
+const BACKDROP = { scene: 'sys-hud', glass: { blur: 0, tint: '#020a0e', opacity: 0.3 } } as const
 
 // Most to least: a build or value that refuses a part still gets the rest.
 export const LOOKS: readonly ThemeSetArgs[] = [
