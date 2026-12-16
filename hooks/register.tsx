@@ -639,9 +639,16 @@ export const register: Register = on => {
             : { text: 'COLD', color: C.tealDim }
         const head = `◢ ${modelName(vitals.model)}${vitals.branch === null ? '' : ` // ${vitals.branch}`}`
         // The body paints the near-black itself too and fills the pane: a surface may keep its own look under
-        // the pane's backgroundColor, which is a request, not a grant.
+        // the pane's backgroundColor, which is a request, not a grant. The desktop scrolls the whole tree, so a
+        // percentage height has nothing to measure against: the body's rows, as the surface reports them, do.
         return (
-          <Box flexDirection="column" gap={1} backgroundColor={PANE_BG} flexGrow={1} minHeight="100%">
+          <Box
+            flexDirection="column"
+            gap={1}
+            backgroundColor={PANE_BG}
+            width="100%"
+            minHeight={e.props.scroll?.bodyRows ?? "100%"}
+          >
             <Box flexDirection="row" justifyContent="space-between">
               <Text color={C.cyan} bold>{head}</Text>
               <Text color={isWorking ? C.amber : C.tealDim} bold>{`${isWorking ? '● ACTIVE' : '◆ STANDBY'}  T+${span(turnMs)}`}</Text>
