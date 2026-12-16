@@ -1,9 +1,10 @@
 import { atom, read, update } from 'claude-code'
-import type { Register, RenderChildren } from 'claude-code'
+import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { ToolEntry, Turn } from '../types'
+import type { AgentRow, LimitRow, ToolEntry, Turn, Vitals } from '../types'
 
 import { COLOR_PROBLEMS, LOOKS, SCENE } from './look'
+import { STILLS } from './stills'
 
 // ── Clocks ─────────────────────────────────────────────────────────────────
 // `tick` drives text redraws (4/s); rasters are repainted by blit at 30fps
@@ -17,6 +18,67 @@ const toolsAtom = atom({ plugin: 'hud', key: 'tools' } as const, [] as ToolEntry
 const turnAtom = atom({ plugin: 'hud', key: 'turn' } as const, { startedAt: null, endedAt: null } as Turn)
 const sessionAtom = atom({ plugin: 'hud', key: 'sessionStartedAt' } as const, 0)
 const workingAtom = atom({ plugin: 'hud', key: 'isWorking' } as const, false)
+const secondAtom = atom({ plugin: 'hud', key: 'second' } as const, 0)
+const NO_VITALS: Vitals = {
+  model: null, branch: null, contextPercent: null, contextWindow: null, limits: [], costUsd: null, cacheExpiresAt: null,
+}
+const vitalsAtom = atom({ plugin: 'hud', key: 'vitals' } as const, NO_VITALS)
+const agentsAtom = atom({ plugin: 'hud', key: 'agents' } as const, [] as AgentRow[])
+
+// Each source is read on its own, so one the host cannot answer leaves the others standing.
+async function refreshVitals($: EngineInterface) {
+  const [usage, model, copy] = await Promise.all([
+    $.session.usage().catch(() => undefined),
+    $.session.model().catch(() => null),
+    $.vcs.detect({ path: '.' }).catch(() => null),
+  ])
+  const limits: LimitRow[] = (usage?.rateLimits ?? []).map(l => ({
+    kind: l.kind,
+    percentUsed: l.percentUsed,
+    resetsAt: l.resetsAt === undefined ? null : Date.parse(l.resetsAt),
+  }))
+  const next: Vitals = {
+    model,
+    branch: copy?.branch ?? null,
+    contextPercent: usage?.context.percent ?? null,
+    contextWindow: usage?.context.window ?? null,
+    limits,
+    costUsd: usage?.cost?.usd ?? null,
+    cacheExpiresAt: usage?.promptCache?.isWarm === true ? (usage.promptCache.expiresAt ?? null) : null,
+  }
+  await update($, vitalsAtom, () => next).catch(() => undefined)
+}
+
+const LIVE_AGENT = new Set(['pending', 'running', 'waiting'])
+async function refreshAgents($: EngineInterface) {
+  const list = await $.agent.list().catch(() => [])
+  const rows: AgentRow[] = list
+    .filter(a => LIVE_AGENT.has(a.status))
+    .map(a => ({ id: a.id, description: a.description, type: a.type, status: a.status, startedAt: a.startTime }))
+  await update($, agentsAtom, () => rows).catch(() => undefined)
+}
+
+// The 4/s tick starts the first time a terminal drawing reads it, so a desktop-only session never runs it.
+let tickTimer: { cancel(): void } | undefined
+async function readTick($: EngineInterface) {
+  tickTimer ??= $.clock.every(TICK_MS, () => {
+    void update($, tickAtom, n => (n + 1) % 1_000_000)
+  })
+  return read($, tickAtom)
+}
+const sceneAtom = atom({ plugin: 'hud', key: 'scene' } as const, 'horizon')
+
+// ── Backdrops: each a shader over a still Svg, chosen with /hud-scene and kept in the store ──
+const SCENES = {
+  solar: 'The solar system in 3D, centred: the sun and eight planets on tilted orbits traced by fine lines and braille dots',
+  horizon: 'The grid as a floor running to a glowing horizon, a halo rising behind it, pulses running down its lanes',
+  margins: 'The solar system edge-on and wide, the sun near the top, the planets sweeping through both margins',
+  planet: 'A giant planet across the top of the window, a tilted ring sweeping down the margins, a moon crossing',
+  corner: 'A compact hologram in the lower right: a turning globe in a stack of rings on a projector pedestal',
+  constellation: 'A network of data nodes over the grid, linked to their neighbours, packets of light running between them',
+} as const
+type SceneName = keyof typeof SCENES
+const isScene = (name: string): name is SceneName => Object.hasOwn(SCENES, name)
 
 // ── Palette ────────────────────────────────────────────────────────────────
 const C = {
@@ -345,9 +407,64 @@ function gaugeSvg(value: number, count: string, isWorking: boolean): string {
 </svg>`
 }
 
+// ── Desktop panel helpers ─────────────────────────────────────────────────
+// `claude-opus-5-5[1m]` → `OPUS 5.5`; anything else as it is, upper-cased, without a bracketed suffix.
+const modelName = (id: string | null) => {
+  if (id === null) return 'MODEL --'
+  const m = /claude-([a-z]+)-(\d+)-(\d+)/.exec(id)
+  const bare = id.includes('[') ? id.slice(0, id.indexOf('[')) : id
+  return (m === null ? bare : `${m[1]} ${m[2]}.${m[3]}`).toUpperCase()
+}
+// Context and limits: cyan with room, amber past 70%, red past 90%.
+const levelColor = (pct: number) => (pct >= 90 ? C.red : pct >= 70 ? C.amber : C.cyan)
+const segBar = (pct: number, width: number) => {
+  const n = Math.round((Math.max(0, Math.min(100, pct)) / 100) * width)
+  return '▰'.repeat(n) + '▱'.repeat(width - n)
+}
+// A tool's time on a log scale: 10 ms is one block, a minute is eight.
+const timeBar = (ms: number | null) => {
+  if (ms === null) return '▹'
+  const n = Math.max(1, Math.min(8, Math.round((Math.log10(Math.max(ms, 10)) - 1) * 2)))
+  return '▮'.repeat(n)
+}
+const LIMIT_NAMES: Record<string, string> = { five_hour: '5H LIMIT', seven_day: '7D LIMIT', spend_limit: 'SPEND' }
+const until = (ms: number) => {
+  const m = Math.max(0, Math.round(ms / 60000))
+  if (m >= 1440) return `${Math.floor(m / 1440)}d ${Math.floor((m % 1440) / 60)}h`
+  return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m`
+}
+const clockTime = (at: number) => {
+  const d = new Date(at)
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+}
+const kTokens = (n: number) => (n >= 1_000_000 ? `${n / 1_000_000}M` : `${Math.round(n / 1000)}K`)
+
+// The context ring: how full the window is, with the tick ring and a slow sweep (faster while Claude works).
+function contextGaugeSvg(pct: number | null, window: number | null, isWorking: boolean): string {
+  const ticks = Array.from({ length: 60 }, (_, k) => {
+    const a = (k / 60) * 2 * Math.PI
+    const p = (r: number) => `${(60 + Math.sin(a) * r).toFixed(1)} ${(60 - Math.cos(a) * r).toFixed(1)}`
+    return `M${p(k % 5 === 0 ? 47 : 50)}L${p(54)}`
+  }).join('')
+  const value = pct === null ? 0 : Math.max(0, Math.min(100, pct)) / 100
+  const arc = (2 * Math.PI * 40 * value).toFixed(1)
+  const color = pct === null ? C.tealDim : levelColor(pct)
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="128" height="128">
+<style>.sw { transform-origin: 60px 60px; animation: spin ${isWorking ? 2.5 : 9}s linear infinite; } @keyframes spin { to { transform: rotate(360deg); } }</style>
+<path d="${ticks}" stroke="${C.tealDim}" stroke-width="0.8"/>
+<circle cx="60" cy="60" r="40" fill="none" stroke="${C.tealDeep}" stroke-width="5"/>
+<circle cx="60" cy="60" r="40" fill="none" stroke="${color}" stroke-width="5" stroke-dasharray="${arc} 400" transform="rotate(-90 60 60)"/>
+<circle cx="60" cy="60" r="32" fill="none" stroke="${C.teal}" stroke-opacity="0.4" stroke-width="0.6" stroke-dasharray="2 3"/>
+<g class="sw"><path d="M60 60V9" stroke="${C.cyan}" stroke-opacity="0.6" stroke-width="0.8"/></g>
+<text x="60" y="50" text-anchor="middle" fill="${C.tealDim}" font-size="8" font-family="monospace" letter-spacing="1">CONTEXT</text>
+<text x="60" y="70" text-anchor="middle" fill="${color}" font-size="19" font-family="monospace" font-weight="bold">${pct === null ? '--' : `${Math.round(pct)}%`}</text>
+<text x="60" y="83" text-anchor="middle" fill="${C.tealDim}" font-size="7.5" font-family="monospace">${window === null ? '' : `OF ${kTokens(window)}`}</text>
+</svg>`
+}
+
 export const register: Register = on => {
-  // Transparent: the terminal's own background shows through the panel.
-  const paneLook = { id: PANE, title: 'SYS.HUD', backgroundColor: 'transparent' }
+  // Near-black, the darkest of the horizon's sky: the panel's gauges light up against it as the stars do.
+  const paneLook = { id: PANE, title: 'SYS.HUD', backgroundColor: '#01060a' }
 
   // Rasters drawn this load, repainted by the frame loop until one is unmounted.
   const live = new Map<string, { requestId: string; key: string; paint: (t: number) => string }>()
@@ -356,10 +473,20 @@ export const register: Register = on => {
   const startedAt = Date.now()
   let lastFrameAt = startedAt
   let inFlight = false
+  // While a turn runs, the desktop pane's turn clock redraws once a second.
+  let turnClock: { cancel(): void } | undefined
 
   on('session.start', async ($, e, next) => {
     await update($, sessionAtom, v => (v === 0 ? Date.now() : v))
     await $.command.register({ name: 'hud', description: 'Open the SYS.HUD telemetry panel' })
+    await $.command.register({
+      name: 'hud-scene',
+      description: `Choose the desktop backdrop: ${Object.keys(SCENES).join(', ')}`,
+    })
+    const saved = await $.store.get('scene').catch(() => undefined)
+    if (typeof saved === 'string' && isScene(saved)) await update($, sceneAtom, () => saved)
+    void refreshVitals($)
+    void refreshAgents($)
 
     // Desktop and mobile look: try the full look, then lesser ones a build refuses less of.
     const unpainted = COLOR_PROBLEMS.find(line => line.startsWith("Desktop won't paint"))
@@ -374,9 +501,6 @@ export const register: Register = on => {
     }
     void $.ui.open(paneLook)
 
-    $.clock.every(TICK_MS, () => {
-      void update($, tickAtom, n => (n + 1) % 1_000_000)
-    })
     $.clock.every(FRAME_MS, () => {
       // Motion follows the wall clock, so a dropped frame skips ahead
       // instead of slowing the animation down.
@@ -405,10 +529,29 @@ export const register: Register = on => {
     return { text: 'SYS.HUD online.' }
   })
 
+  on('command.run', { command: 'hud-scene' }, async ($, e) => {
+    const wanted = e.args.trim().toLowerCase()
+    const current = await read($, sceneAtom)
+    const menu = Object.entries(SCENES)
+      .map(([name, about]) => `${name === current ? '▸' : ' '} ${name.padEnd(13)} ${about}`)
+      .join('\n')
+    if (wanted === '') return { text: `Backdrop: ${current}\n\n${menu}\n\n/hud-scene <name> to switch.` }
+    if (!isScene(wanted)) return { text: `No backdrop called "${wanted}".\n\n${menu}` }
+    await update($, sceneAtom, () => wanted)
+    // Kept for later sessions; a store that cannot be written leaves the choice for this session alone.
+    await $.store.set('scene', wanted).catch((error: unknown) => $.ui.log(`hud: scene not saved: ${String(error)}`))
+    return { text: `Backdrop: ${wanted}. ${SCENES[wanted]}.` }
+  })
+
   // ── Telemetry ────────────────────────────────────────────────────────────
   on('prompt.submit', async ($, e, next) => {
     isWorkingNow = true
     await update($, workingAtom, () => true)
+    turnClock?.cancel()
+    turnClock = $.clock.every(1000, () => {
+      void update($, secondAtom, n => (n + 1) % 1_000_000)
+      void refreshAgents($)
+    })
     await update($, turnAtom, () => ({ startedAt: Date.now(), endedAt: null }))
     return next(e)
   }).catch(($, e, next) => (next.called ? undefined : next(e)))
@@ -416,13 +559,17 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     isWorkingNow = false
     await update($, workingAtom, () => false)
+    turnClock?.cancel()
+    turnClock = undefined
+    await refreshVitals($)
+    await refreshAgents($)
     await update($, turnAtom, turn => ({ ...turn, endedAt: Date.now() }))
     return next(e)
   })
 
   on('tool.call', async ($, e, next) => {
     const started = Date.now()
-    const entry: ToolEntry = { id: e.tool_use_id, tool: e.tool, target: targetOf(e), ms: null, state: 'RUN' }
+    const entry: ToolEntry = { id: e.tool_use_id, tool: e.tool, target: targetOf(e), ms: null, state: 'RUN', at: started }
     await update($, toolsAtom, list => [...list, entry].slice(-50)).catch(() => undefined)
     const ran = await next(e)
     const failed = ran.deny !== undefined || ran.isError === true
@@ -432,9 +579,30 @@ export const register: Register = on => {
     return ran
   }).catch(($, e, next) => (next.called ? undefined : next(e)))
 
+  // The engine measures context, limits, cost and the cache after each response: the panel follows.
+  on('session.measure', async ($, e, next) => {
+    const measured = await next(e)
+    await refreshVitals($)
+    return measured
+  }).catch(($, e, next) => (next.called ? undefined : next(e)))
+
+  on('agent.spawn', async ($, e, next) => {
+    const spawned = await next(e)
+    await refreshAgents($)
+    return spawned
+  }).catch(($, e, next) => (next.called ? undefined : next(e)))
+
+  on('agent.report', async ($, e, next) => {
+    const reported = await next(e)
+    await refreshAgents($)
+    return reported
+  }).catch(($, e, next) => (next.called ? undefined : next(e)))
+
   // ── The HUD panel ────────────────────────────────────────────────────────
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     if (e.surface !== 'terminal') {
+      // Read only to redraw: the turn clock below is worked out from the wall clock.
+      await read($, secondAtom)
       const tools = await read($, toolsAtom)
       const isWorking = await read($, workingAtom)
       const turn = await read($, turnAtom)
@@ -455,28 +623,89 @@ export const register: Register = on => {
       })
       if (e.surface === 'desktop') {
         const { Box, Text, Svg } = $.ui.resolve(e)
+        const vitals = await read($, vitalsAtom)
+        const agents = await read($, agentsAtom)
+        const now = Date.now()
+        const turnStart = turn.startedAt
+        const thisTurn = turnStart === null ? [] : tools.filter(x => (x.at ?? 0) >= turnStart)
+        const turnFaults = thisTurn.filter(x => x.state === 'ERR').length
+        const recent = thisTurn.slice(-8)
+        const pct = vitals.contextPercent
+        const cache =
+          vitals.cacheExpiresAt !== null && vitals.cacheExpiresAt > now
+            ? { text: `WARM TO ${clockTime(vitals.cacheExpiresAt)}`, color: C.teal }
+            : { text: 'COLD', color: C.tealDim }
+        const head = `◢ ${modelName(vitals.model)}${vitals.branch === null ? '' : ` // ${vitals.branch}`}`
         return (
           <Box flexDirection="column" gap={1}>
-            <Text color={C.cyan} bold>◢ CLAUDE // SYS.HUD ◣</Text>
+            <Box flexDirection="row" justifyContent="space-between">
+              <Text color={C.cyan} bold>{head}</Text>
+              <Text color={isWorking ? C.amber : C.tealDim} bold>{`${isWorking ? '● ACTIVE' : '◆ STANDBY'}  T+${span(turnMs)}`}</Text>
+            </Box>
             <Box flexDirection="row" gap={2}>
-              <Svg source={gaugeSvg(okRatio, count, isWorking)} alt={`${count} tool calls, ${(okRatio * 100).toFixed(0)}% succeeded`} isInteractive />
-              <Box flexDirection="column">
-                {readouts.map(([label, value, color]) => (
+              <Svg
+                source={contextGaugeSvg(pct, vitals.contextWindow, isWorking)}
+                alt={pct === null ? 'Context not measured yet' : `Context ${Math.round(pct)}% used`}
+                isInteractive
+              />
+              <Box flexDirection="column" gap={1}>
+                {vitals.limits.length === 0 && (
                   <Box flexDirection="column">
-                    <Text color={C.tealDim}>{label}</Text>
-                    <Text color={color} bold>{value}</Text>
+                    <Text color={C.tealDim}>USAGE LIMITS</Text>
+                    <Text color={C.tealDim}>awaiting first response…</Text>
+                  </Box>
+                )}
+                {vitals.limits.map(l => (
+                  <Box flexDirection="column">
+                    <Text color={C.tealDim}>
+                      {`${LIMIT_NAMES[l.kind] ?? l.kind.toUpperCase()}${l.resetsAt === null ? '' : `  ↺ ${until(l.resetsAt - now)}`}`}
+                    </Text>
+                    <Text color={levelColor(l.percentUsed)}>{`${segBar(l.percentUsed, 12)} ${l.percentUsed.toFixed(0).padStart(3)}%`}</Text>
                   </Box>
                 ))}
+                <Box flexDirection="row" gap={2}>
+                  <Box flexDirection="column">
+                    <Text color={C.tealDim}>COST</Text>
+                    <Text color={C.white} bold>{vitals.costUsd === null ? '$-.--' : `$${vitals.costUsd.toFixed(2)}`}</Text>
+                  </Box>
+                  <Box flexDirection="column">
+                    <Text color={C.tealDim}>CACHE</Text>
+                    <Text color={cache.color} bold>{cache.text}</Text>
+                  </Box>
+                </Box>
               </Box>
             </Box>
-            <Text color={C.teal} bold>▌SIGNAL PROCESSING</Text>
-            {table.length === 0 && <Text color={C.tealDim}>awaiting telemetry…</Text>}
-            {table.map(({ x, isNewest, color }) => (
+            <Box flexDirection="row" gap={2}>
+              <Text color={C.teal} bold>▌THIS TURN</Text>
+              <Text color={C.rowB}>{`${String(thisTurn.length).padStart(2, '0')} TOOLS`}</Text>
+              {turnFaults > 0 && <Text color={C.red}>{`${String(turnFaults).padStart(2, '0')} FAULT${turnFaults === 1 ? '' : 'S'}`}</Text>}
+            </Box>
+            {recent.length === 0 && <Text color={C.tealDim}>no tools yet this turn</Text>}
+            {recent.map((x, i) => {
+              const isNewest = i === recent.length - 1
+              const color = x.state === 'ERR' ? C.red : x.state === 'RUN' ? C.amber : C.teal
+              const took = x.ms === null ? '…' : x.ms >= 1000 ? `${(x.ms / 1000).toFixed(1)}s` : `${x.ms}ms`
+              return (
+                <Box flexDirection="row" gap={1}>
+                  <Text color={isNewest ? C.amber : C.rowA} bold={isNewest}>{cut(x.tool, 6)}</Text>
+                  <Text color={C.rowB}>{cut(x.target, 22)}</Text>
+                  <Text color={color}>{timeBar(x.ms).padEnd(8)}</Text>
+                  <Text color={x.state === 'ERR' ? C.red : C.tealDim}>{x.state === 'ERR' ? `${took} ERR` : took}</Text>
+                </Box>
+              )
+            })}
+            {agents.length > 0 && (
+              <Box flexDirection="row" gap={2}>
+                <Text color={C.teal} bold>▌AGENTS</Text>
+                <Text color={C.rowB}>{`${String(agents.length).padStart(2, '0')} LIVE`}</Text>
+              </Box>
+            )}
+            {agents.map(a => (
               <Box flexDirection="row" gap={1}>
-                <Text color={isNewest ? C.amber : C.rowA} bold={isNewest}>{x.tool}</Text>
-                <Text color={C.rowB}>{cut(x.target, 28).trimEnd()}</Text>
-                <Text color={C.tealDim}>{x.ms === null ? '…' : `${x.ms}ms`}</Text>
-                <Text color={color} bold>{x.state}</Text>
+                <Text color={a.status === 'running' ? C.amber : C.tealDim}>{a.status === 'running' ? '●' : '◌'}</Text>
+                <Text color={C.rowA}>{cut(a.description, 24)}</Text>
+                <Text color={C.tealDim}>{cut(a.type, 10)}</Text>
+                <Text color={C.white}>{span(now - a.startedAt)}</Text>
               </Box>
             ))}
           </Box>
@@ -495,7 +724,7 @@ export const register: Register = on => {
       )
     }
     const { Box, Text, Raster } = $.ui.resolve(e)
-    const tick = await read($, tickAtom)
+    const tick = await readTick($)
     const tools = await read($, toolsAtom)
     const turn = await read($, turnAtom)
     const since = await read($, sessionAtom)
@@ -608,7 +837,7 @@ export const register: Register = on => {
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.surface !== 'terminal' || e.props.hasSurvey) return next(e)
     const { Box, Text, Raster } = $.ui.resolve(e)
-    const tick = await read($, tickAtom)
+    const tick = await readTick($)
     const tools = await read($, toolsAtom)
     const turn = await read($, turnAtom)
     const isWorking = await read($, workingAtom)
@@ -654,7 +883,7 @@ export const register: Register = on => {
     if (!segments.some(s => s.kind !== 'md')) return next(e)
 
     const { Box, Text, Markdown } = $.ui.resolve(e)
-    const tick = e.props.onScreen === null ? 0 : await read($, tickAtom)
+    const tick = e.props.onScreen === null ? 0 : await readTick($)
     const t = (tick * TICK_MS) / 1000
     const maxCol = Math.max(12, Math.floor(((e.viewport?.columns ?? 120) - 10) / 3))
 
@@ -739,11 +968,31 @@ export const register: Register = on => {
   })
 
   // ── Desktop backdrop scene ───────────────────────────────────────────────
-  on('ui.render', { component: 'Backdrop' }, ($, e, next) => {
+  // The chosen scene's shader over its still Svg, which mobile and Reduce Motion show alone. `busy` wakes the
+  // scene while Claude works; the app eases it, so it is sent only as it flips. Each Shader names its file as a
+  // literal, as the engine reads it off the source.
+  on('ui.render', { component: 'Backdrop' }, async ($, e, next) => {
     if (e.surface !== 'desktop' && e.surface !== 'mobile') return next(e)
     if (e.props.scene !== 'sys-hud') return next(e)
-    const { Svg } = $.ui.resolve(e)
-    return <Svg source={SCENE} alt="A dark teal HUD grid with a radar sweep, readout bars and a slow scan line" isInteractive />
+    const { Svg, Shader } = $.ui.resolve(e)
+    const busy = { busy: (await read($, workingAtom)) ? 1 : 0 }
+    const name = await read($, sceneAtom)
+    const scene: SceneName = isScene(name) ? name : 'horizon'
+    const still = <Svg source={scene === 'solar' ? SCENE : STILLS[scene]} alt={SCENES[scene]} isInteractive />
+    switch (scene) {
+      case 'horizon':
+        return <Shader module="./horizon.ts" values={busy}>{still}</Shader>
+      case 'margins':
+        return <Shader module="./margins.ts" values={busy}>{still}</Shader>
+      case 'planet':
+        return <Shader module="./planet.ts" values={busy}>{still}</Shader>
+      case 'corner':
+        return <Shader module="./corner.ts" values={busy}>{still}</Shader>
+      case 'constellation':
+        return <Shader module="./constellation.ts" values={busy}>{still}</Shader>
+      default:
+        return <Shader module="./hologram.ts" values={busy}>{still}</Shader>
+    }
   })
 
   // ── Tool rows: a status tag and duration beside each call ────────────────
@@ -797,7 +1046,7 @@ export const register: Register = on => {
   on('ui.render', { component: 'Spinner' }, async ($, e, next) => {
     if (e.surface !== 'terminal') return next(e)
     const { Box, Text } = $.ui.resolve(e)
-    const tick = await read($, tickAtom)
+    const tick = await readTick($)
     const word = [...(e.props.message ?? e.props.word).toUpperCase()]
     const hl = (tick % (word.length + 6)) - 3
     const letters = word.map((ch, i) => {
@@ -823,7 +1072,7 @@ export const register: Register = on => {
   on('ui.render', { component: 'Underlay' }, async ($, e, next) => {
     if (e.surface !== 'terminal') return next(e)
     const { Box, Text } = $.ui.resolve(e)
-    const tick = await read($, tickAtom)
+    const tick = await readTick($)
     const { columns, rows } = e.props
     const scanRow = tick % (rows + 10)
     const glowCol = (tick * 2) % (columns + 20)
