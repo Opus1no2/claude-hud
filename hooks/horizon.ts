@@ -14,7 +14,7 @@ import {
   picture, scene, shader, size, sqrt, step, time, unsigned, values, vec2, vec3, vec4,
 } from 'claude-code/shader'
 
-const knobs = values({ busy: [0, 1] })
+const knobs = values({ busy: [0, 1], pane: [0, 1] })
 const VW = 1600
 const VH = 1000
 const HY = 170
@@ -27,6 +27,8 @@ const AMBER = vec3(1, 0.58, 0.16)
 // The shooting stars' colour: the ice of the globe's lights, lifted most of the way to white.
 const STAR = vec3(0.88, 0.99, 1)
 const FLOOR = vec3(0.012, 0.055, 0.07)
+// The HUD panel's near-black (#01060a): the scene fades to it right of the chat while the panel is open.
+const PANE_BG = vec3(0.004, 0.024, 0.039)
 // The atmosphere's colour: a violet haze that hangs just above the horizon, under the cyan line.
 const VIOLET = vec3(0.55, 0.34, 1)
 // The sky the still paints (stills.ts, #sky): its gradient's stops, from the horizon up, and where each sits as a
@@ -362,7 +364,12 @@ const floorScene = picture(p => {
   const still = vec3(mix(vec3(scene.sample(p.uv).rgb), skyAt, 1 - smoothstep(HANDOVER_IN, HANDOVER_OUT, gr)))
   const base = vec3(mix(still * mix(1, 0.7, reading), FLOOR, ground))
   const light = vec3(vec3(1) - exp(vec3(glow * -1.2)))
-  return vec4(vec3(base + light * (vec3(1) - base)), 1)
+  // `pane` (set while the HUD panel is open): right of the conversation the scene fades to the panel's near-black,
+  // so the app's see-through frame round the panel shows near-black, not the scene. The fade starts just past the
+  // message box's right edge, the nearest edge the shader knows to the panel's.
+  const shade = knobs.pane * smoothstep(right + 0.012, right + 0.045, p.uv.x)
+  const lit = vec3(base + light * (vec3(1) - base))
+  return vec4(vec3(mix(lit, PANE_BG, shade * 0.97)), 1)
 })
 
 export default shader({ fps: 30, passes: [lanesTex, rowsCol, nebulaTex,globeTex, ringTex, ringTexC, haloTex, floorScene] })
