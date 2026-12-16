@@ -42,8 +42,6 @@ declare module 'claude-code' {
       scene: string
       vitals: Vitals
       agents: AgentRow[]
-      /** Whether the HUD panel is open and drawn; the horizon darkens behind it. */
-      paneOpen: boolean
     }
   }
 }

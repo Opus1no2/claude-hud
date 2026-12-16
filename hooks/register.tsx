@@ -67,9 +67,6 @@ async function readTick($: EngineInterface) {
   return read($, tickAtom)
 }
 const sceneAtom = atom({ plugin: 'hud', key: 'scene' } as const, 'horizon')
-// Whether the HUD panel is open and drawn: the horizon darkens the strip behind it, so the app's see-through
-// frame round the panel reads as near-black too.
-const paneOpenAtom = atom({ plugin: 'hud', key: 'paneOpen' } as const, false)
 
 // ── Backdrops: each a shader over a still Svg, chosen with /hud-scene and kept in the store ──
 const SCENES = {
@@ -467,14 +464,9 @@ function contextGaugeSvg(pct: number | null, window: number | null, isWorking: b
 </svg>`
 }
 
-// Opens the HUD panel and notes whether a surface draws it, for the horizon to darken behind it.
-async function openPane($: EngineInterface) {
-  const opened = (await $.ui.open({ id: PANE, title: 'SYS.HUD', backgroundColor: PANE_BG })) as { isPlaced?: boolean }
-  await update($, paneOpenAtom, () => opened.isPlaced === true)
-}
-
 export const register: Register = on => {
   // Near-black, the darkest of the horizon's sky: the panel's gauges light up against it as the stars do.
+  const paneLook = { id: PANE, title: 'SYS.HUD', backgroundColor: PANE_BG }
 
   // Rasters drawn this load, repainted by the frame loop until one is unmounted.
   const live = new Map<string, { requestId: string; key: string; paint: (t: number) => string }>()
@@ -509,7 +501,7 @@ export const register: Register = on => {
         $.ui.log(`hud: theme part refused: ${String(error)}`)
       }
     }
-    void openPane($)
+    void $.ui.open(paneLook)
 
     $.clock.every(FRAME_MS, () => {
       // Motion follows the wall clock, so a dropped frame skips ahead
@@ -534,14 +526,8 @@ export const register: Register = on => {
     return next(e)
   })
 
-  on('ui.close', async ($, e, next) => {
-    const result = await next(e)
-    if (e.id === PANE) await update($, paneOpenAtom, () => false)
-    return result
-  })
-
   on('command.run', { command: 'hud' }, async $ => {
-    await openPane($)
+    await $.ui.open(paneLook)
     return { text: 'SYS.HUD online.' }
   })
 
@@ -1006,11 +992,7 @@ export const register: Register = on => {
     const still = <Svg source={scene === 'solar' ? SCENE : STILLS[scene]} alt={SCENES[scene]} isInteractive />
     switch (scene) {
       case 'horizon':
-        return (
-          <Shader module="./horizon.ts" values={{ ...busy, pane: (await read($, paneOpenAtom)) ? 1 : 0 }}>
-            {still}
-          </Shader>
-        )
+        return <Shader module="./horizon.ts" values={busy}>{still}</Shader>
       case 'margins':
         return <Shader module="./margins.ts" values={busy}>{still}</Shader>
       case 'planet':
