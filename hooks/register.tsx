@@ -81,6 +81,8 @@ type SceneName = keyof typeof SCENES
 const isScene = (name: string): name is SceneName => Object.hasOwn(SCENES, name)
 
 // ── Palette ────────────────────────────────────────────────────────────────
+// The HUD panel's ground on the desktop: near-black, the darkest of the horizon's sky.
+const PANE_BG = '#01060a'
 const C = {
   cyan: '#5ff7ff',
   teal: '#2de2e6',
@@ -464,7 +466,7 @@ function contextGaugeSvg(pct: number | null, window: number | null, isWorking: b
 
 export const register: Register = on => {
   // Near-black, the darkest of the horizon's sky: the panel's gauges light up against it as the stars do.
-  const paneLook = { id: PANE, title: 'SYS.HUD', backgroundColor: '#01060a' }
+  const paneLook = { id: PANE, title: 'SYS.HUD', backgroundColor: PANE_BG }
 
   // Rasters drawn this load, repainted by the frame loop until one is unmounted.
   const live = new Map<string, { requestId: string; key: string; paint: (t: number) => string }>()
@@ -636,8 +638,10 @@ export const register: Register = on => {
             ? { text: `WARM TO ${clockTime(vitals.cacheExpiresAt)}`, color: C.teal }
             : { text: 'COLD', color: C.tealDim }
         const head = `◢ ${modelName(vitals.model)}${vitals.branch === null ? '' : ` // ${vitals.branch}`}`
+        // The body paints the near-black itself too and fills the pane: a surface may keep its own look under
+        // the pane's backgroundColor, which is a request, not a grant.
         return (
-          <Box flexDirection="column" gap={1}>
+          <Box flexDirection="column" gap={1} backgroundColor={PANE_BG} flexGrow={1} minHeight="100%">
             <Box flexDirection="row" justifyContent="space-between">
               <Text color={C.cyan} bold>{head}</Text>
               <Text color={isWorking ? C.amber : C.tealDim} bold>{`${isWorking ? '● ACTIVE' : '◆ STANDBY'}  T+${span(turnMs)}`}</Text>
