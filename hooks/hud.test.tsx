@@ -11,7 +11,7 @@ test('a reply with a table draws a HUD table', async $ => {
   await ui.unmount()
 })
 
-test('the panel draws its helix and waveform rasters', async $ => {
+test('the panel draws its helix and heartbeat trace rasters', async $ => {
   const ui = await $.ui.mount({
     ...T, component: 'Pane', requestId: 'hud',
     props: { title: 'SYS.HUD', isFocused: false, bodyColumns: 48, placement: 'dock' } as never,
@@ -21,7 +21,7 @@ test('the panel draws its helix and waveform rasters', async $ => {
   // Beside the readouts at 48 columns: 35 x 8 cells, 12 bytes each, base64.
   expect((helix?.props as { columns: number }).columns).toBe(35)
   expect((helix?.props as { cells: string }).cells.length).toBe(Math.ceil((35 * 8 * 12) / 3) * 4)
-  expect(await ui.find({ type: 'Raster', key: 'wave' })).toBeDefined()
+  expect(await ui.find({ type: 'Raster', key: 'trace' })).toBeDefined()
   await ui.unmount()
 })
 

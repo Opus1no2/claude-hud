@@ -353,41 +353,107 @@ function paintHelix(t: number, cols: number, rows: number, okRatio: number): str
   return p.cells()
 }
 
-// Oscilloscope in braille: a fine magenta→violet→cyan trace over a dotted
-// baseline, louder while a turn runs. One canvas per width.
-const waveCanvases = new Map<number, { p: Canvas; colors: Int32Array }>()
-function paintWave(t: number, cols: number, rows: number, level: number): string {
-  const W = cols * 2
-  const H = rows * 4
-  let entry = waveCanvases.get(cols * 64 + rows)
-  if (entry === undefined) {
-    const colors = new Int32Array(W)
-    for (let x = 0; x < W; x++) {
-      const u = W > 1 ? x / (W - 1) : 0
-      colors[x] = u < 0.5 ? mixI(P.magenta, P.violet, u * 2) : mixI(P.violet, P.cyan, (u - 0.5) * 2)
+// Heartbeat trace in box-drawing lines: a flat line on the middle row that
+// scrolls left on the wall clock, one full blip per tool call (amber while it
+// runs, teal once done, red if it failed) and a small dim beat every
+// TRACE_BEAT_MS while a turn runs between calls. Blips fade as they age. It
+// moves a whole cell at a time, so only the cells under a blip change; once
+// idle with nothing on screen, nothing changes at all.
+const TRACE_ROWS = 3
+const TRACE_SPEED = 6 // columns per second
+const TRACE_BEAT_MS = 1500
+const TRACE_GAP_MS = (5 / TRACE_SPEED) * 1000 // a blip's width in time: closer ones queue up behind it
+type Blip = { at: number; id: string; state: 'RUN' | 'OK' | 'ERR' }
+const blips: Blip[] = []
+const workSpans: { start: number; end: number | null }[] = []
+function traceCall(id: string, now: number) {
+  const last = blips[blips.length - 1]
+  blips.push({ at: last === undefined ? now : Math.max(now, last.at + TRACE_GAP_MS), id, state: 'RUN' })
+  if (blips.length > 200) blips.splice(0, blips.length - 200)
+}
+function traceDone(id: string, state: 'OK' | 'ERR') {
+  const blip = blips.find(b => b.id === id)
+  if (blip !== undefined) blip.state = state
+}
+function traceWork(isWorking: boolean, now: number) {
+  const open = workSpans[workSpans.length - 1]
+  if (isWorking && (open === undefined || open.end !== null)) workSpans.push({ start: now, end: null })
+  if (!isWorking && open !== undefined && open.end === null) open.end = now
+  if (workSpans.length > 50) workSpans.splice(0, workSpans.length - 50)
+}
+
+// Full blip, columns 1..4 of it, as [top, middle, bottom]; '' keeps the line.
+const BLIP = [
+  ['╭', '╯', ''],
+  ['╮', '╰', ''],
+  ['', '╮', '╰'],
+  ['', '╭', '╯'],
+]
+// Small beat: up a row and back.
+const BEAT = [
+  ['╭', '╯', ''],
+  ['╮', '╰', ''],
+]
+const traceGrids = new Map<number, { words: Uint32Array; encoded: string; cp: Int32Array; fg: Int32Array }>()
+const TRACE_HEAD = { RUN: P.amber, OK: P.cyan, ERR: num(C.red) } as const
+function paintTrace(cols: number): string {
+  let g = traceGrids.get(cols)
+  if (g === undefined) {
+    const n = cols * TRACE_ROWS
+    g = { words: new Uint32Array(n * 3).fill(0xffffffff), encoded: '', cp: new Int32Array(n), fg: new Int32Array(n) }
+    if (traceGrids.size >= 8) traceGrids.clear()
+    traceGrids.set(cols, g)
+  }
+  const { words, cp, fg } = g
+  const now = Date.now()
+  const span = (cols / TRACE_SPEED) * 1000
+  // The column a moment is drawn at: the right edge is now; whole cells only.
+  const colOf = (at: number) => cols - 1 - Math.floor(((now - at) / 1000) * TRACE_SPEED)
+  const fade = (at: number, color: number) =>
+    mixI(P.tealDeep, color, 0.35 + (0.65 * Math.round((1 - Math.min(1, (now - at) / span)) * COLOR_STEPS)) / COLOR_STEPS)
+  cp.fill(0x20)
+  for (let c = 0; c < cols; c++) {
+    cp[cols + c] = 0x2500
+    fg[cols + c] = P.tealDim
+  }
+  const stamp = (start: number, shape: string[][], color: number) => {
+    for (let i = 0; i < shape.length; i++) {
+      const c = start + 1 + i
+      if (c < 0 || c >= cols) continue
+      for (let r = 0; r < TRACE_ROWS; r++) {
+        const ch = shape[i]![r]!
+        if (ch === '') continue
+        cp[r * cols + c] = ch.codePointAt(0)!
+        fg[r * cols + c] = color
+      }
     }
-    entry = { p: new Canvas(cols, rows * 2), colors }
-    if (waveCanvases.size >= 8) waveCanvases.clear()
-    waveCanvases.set(cols * 64 + rows, entry)
   }
-  const { p, colors } = entry
-  p.clear()
-  const mid = (H - 1) / 2
-  for (let x = 0; x < W; x += 4) p.dot(x, mid, P.grid)
-  let px = 0
-  let py = 0
-  for (let x = 0; x < W; x++) {
-    const u = W > 1 ? x / (W - 1) : 0
-    const env = 0.35 + 0.65 * Math.sin(Math.PI * u)
-    const xs = x / 2
-    const v = 0.55 * Math.sin(xs * 0.42 + t * 7) + 0.3 * Math.sin(xs * 0.17 - t * 3.3) + 0.15 * Math.sin(xs * 1.3 + t * 11)
-    const y = mid + v * env * (0.15 + 0.85 * level) * (H / 2 - 0.5)
-    if (x === 0) p.dot(x, y, colors[x]!)
-    else p.line(px, py, x, y, colors[x]!)
-    px = x
-    py = y
+  // Beats first, where no call's blip is near, so a call draws over them.
+  for (const s of workSpans) {
+    const end = s.end ?? now
+    if (end < now - span) continue
+    for (let at = Math.ceil(Math.max(s.start, now - span) / TRACE_BEAT_MS) * TRACE_BEAT_MS; at <= end; at += TRACE_BEAT_MS) {
+      if (blips.some(b => Math.abs(b.at - at) < TRACE_GAP_MS)) continue
+      stamp(colOf(at), BEAT, fade(at, P.tealDim))
+    }
   }
-  return p.cells()
+  for (const b of blips) {
+    if (b.at > now || b.at < now - span - 1000) continue
+    stamp(colOf(b.at), BLIP, fade(b.at, TRACE_HEAD[b.state]))
+  }
+  let changed = false
+  for (let i = 0; i < cols * TRACE_ROWS; i++) {
+    const j = i * 3
+    const color = cp[i] === 0x20 ? DEFAULT : fg[i]!
+    if (words[j] !== cp[i] || words[j + 1] !== color) {
+      words[j] = cp[i]!
+      words[j + 1] = color
+      words[j + 2] = DEFAULT
+      changed = true
+    }
+  }
+  if (changed) g.encoded = base64(new Uint8Array(words.buffer))
+  return g.encoded
 }
 
 // One-row equalizer for the status strip.
@@ -707,6 +773,7 @@ export const register: Register = on => {
   on('prompt.submit', async ($, e, next) => {
     isWorkingNow = true
     tickBusy = true
+    traceWork(true, Date.now())
     runFrames($, FRAME_MS)
     await update($, workingAtom, () => true)
     turnClock?.cancel()
@@ -721,6 +788,7 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     isWorkingNow = false
     tickBusy = false
+    traceWork(false, Date.now())
     await update($, workingAtom, () => false)
     turnClock?.cancel()
     turnClock = undefined
@@ -734,11 +802,13 @@ export const register: Register = on => {
     const started = Date.now()
     const entry: ToolEntry = { id: e.tool_use_id, tool: e.tool, target: targetOf(e), ms: null, state: 'RUN', at: started }
     running.add(entry.id)
+    traceCall(entry.id, started)
     await update($, toolsAtom, list => [...list, entry].slice(-50)).catch(() => undefined)
     const ran = await next(e)
     const failed = ran.deny !== undefined || ran.isError === true
     finished.set(entry.id, { ms: Date.now() - started, state: failed ? 'ERR' : 'OK' })
     running.delete(entry.id)
+    traceDone(entry.id, failed ? 'ERR' : 'OK')
     if (finished.size > 2000) finished.delete(finished.keys().next().value as string)
     await update($, toolsAtom, list =>
       list.map(one => (one.id === entry.id ? { ...one, ms: Date.now() - started, state: failed ? 'ERR' : 'OK' } : one)),
@@ -910,8 +980,8 @@ export const register: Register = on => {
     const isWide = w >= 44
     const helixCols = isWide ? w - 13 : w
     const helixCells = track(`${e.requestId}:helix`, e.requestId, 'helix', t => paintHelix(t, helixCols, HELIX_ROWS, okRatio))
-    const waveCols = Math.max(10, w - 2)
-    const waveCells = track(`${e.requestId}:wave`, e.requestId, 'wave', t => paintWave(t, waveCols, 3, level))
+    const traceCols = Math.max(10, w - 2)
+    const traceCells = track(`${e.requestId}:trace`, e.requestId, 'trace', () => paintTrace(traceCols))
 
     const title = (label: string, right = '') => (
       <Box flexDirection="row" width={w}>
@@ -972,7 +1042,7 @@ export const register: Register = on => {
         )}
         {title('SIGNAL', isWorking ? 'RX ▲' : 'IDLE')}
         <Box paddingLeft={1}>
-          <Raster key="wave" columns={waveCols} rows={3} cells={waveCells} />
+          <Raster key="trace" columns={traceCols} rows={TRACE_ROWS} cells={traceCells} />
         </Box>
         {title('SIGNAL PROCESSING', `${tools.length} EVT`)}
         <Text color={C.tealDim} bold> {head}</Text>
