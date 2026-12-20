@@ -7,10 +7,12 @@ import { COLOR_PROBLEMS, LOOKS, SCENE } from './look'
 import { STILLS } from './stills'
 
 // ── Clocks ─────────────────────────────────────────────────────────────────
-// `tick` drives text redraws (4/s); rasters are repainted by blit at 30fps
-// without any redraw.
+// `tick` drives text redraws: 4/s during a turn, 1/s idle (just the clock).
+// Rasters are repainted by blit at 15fps during a turn, and freeze once the
+// idle level has settled.
 const TICK_MS = 250
-const FRAME_MS = 33
+const FRAME_MS = 66
+const IDLE_LEVEL = 0.18
 const PANE = 'hud'
 
 const tickAtom = atom({ plugin: 'hud', key: 'tick' } as const, 0)
@@ -58,10 +60,15 @@ async function refreshAgents($: EngineInterface) {
   await update($, agentsAtom, () => rows).catch(() => undefined)
 }
 
-// The 4/s tick starts the first time a terminal drawing reads it, so a desktop-only session never runs it.
+// The tick starts the first time a terminal drawing reads it, so a desktop-only session never runs it.
+// It steps 4/s while a turn runs and once a second idle, which is all the clock needs.
 let tickTimer: { cancel(): void } | undefined
+let tickCount = 0
+let tickBusy = false
 async function readTick($: EngineInterface) {
   tickTimer ??= $.clock.every(TICK_MS, () => {
+    tickCount++
+    if (!tickBusy && tickCount % 4 !== 0) return
     void update($, tickAtom, n => (n + 1) % 1_000_000)
   })
   return read($, tickAtom)
@@ -320,7 +327,17 @@ function splitRow(line: string): string[] {
   return s.split(/(?<!\\)\|/).map(cell => cell.trim().replace(/\\\|/g, '|'))
 }
 
+// Parsed replies, so redraws of the same text don't re-parse it.
+const segmentCache = new Map<string, Segment[]>()
 function segment(text: string): Segment[] {
+  const hit = segmentCache.get(text)
+  if (hit !== undefined) return hit
+  const parsed = parseSegments(text)
+  if (segmentCache.size >= 200) segmentCache.delete(segmentCache.keys().next().value as string)
+  segmentCache.set(text, parsed)
+  return parsed
+}
+function parseSegments(text: string): Segment[] {
   const lines = text.split('\n')
   const out: Segment[] = []
   let md: string[] = []
@@ -473,6 +490,9 @@ export const register: Register = on => {
   const startedAt = Date.now()
   let lastFrameAt = startedAt
   let inFlight = false
+  const nowT = () => (Date.now() - startedAt) / 1000
+  // Finished tool calls, so their rows stop reading (and redrawing on) the tools atom.
+  const finished = new Map<string, Pick<ToolEntry, 'ms' | 'state'>>()
   // While a turn runs, the desktop pane's turn clock redraws once a second.
   let turnClock: { cancel(): void } | undefined
 
@@ -507,8 +527,9 @@ export const register: Register = on => {
       const nowMs = Date.now()
       const dt = Math.min(0.25, (nowMs - lastFrameAt) / 1000)
       lastFrameAt = nowMs
-      level += ((isWorkingNow ? 1 : 0.18) - level) * (1 - Math.exp(-dt * 2.5))
-      if (inFlight || live.size === 0) return
+      level += ((isWorkingNow ? 1 : IDLE_LEVEL) - level) * (1 - Math.exp(-dt * 2.5))
+      const settled = !isWorkingNow && level - IDLE_LEVEL < 0.005
+      if (settled || inFlight || live.size === 0) return
       inFlight = true
       const t = (nowMs - startedAt) / 1000
       void Promise.all(
@@ -546,6 +567,7 @@ export const register: Register = on => {
   // ── Telemetry ────────────────────────────────────────────────────────────
   on('prompt.submit', async ($, e, next) => {
     isWorkingNow = true
+    tickBusy = true
     await update($, workingAtom, () => true)
     turnClock?.cancel()
     turnClock = $.clock.every(1000, () => {
@@ -558,6 +580,7 @@ export const register: Register = on => {
 
   on('turn.complete', async ($, e, next) => {
     isWorkingNow = false
+    tickBusy = false
     await update($, workingAtom, () => false)
     turnClock?.cancel()
     turnClock = undefined
@@ -573,6 +596,8 @@ export const register: Register = on => {
     await update($, toolsAtom, list => [...list, entry].slice(-50)).catch(() => undefined)
     const ran = await next(e)
     const failed = ran.deny !== undefined || ran.isError === true
+    finished.set(entry.id, { ms: Date.now() - started, state: failed ? 'ERR' : 'OK' })
+    if (finished.size > 2000) finished.delete(finished.keys().next().value as string)
     await update($, toolsAtom, list =>
       list.map(one => (one.id === entry.id ? { ...one, ms: Date.now() - started, state: failed ? 'ERR' : 'OK' } : one)),
     ).catch(() => undefined)
@@ -775,7 +800,7 @@ export const register: Register = on => {
       </Box>
     )
 
-    const gauge = <Raster key="gauge" columns={GAUGE_COLS} rows={GAUGE_ROWS} cells={paintGauge(0, okRatio, level, gaugeCenter, 'TOOLS')} />
+    const gauge = <Raster key="gauge" columns={GAUGE_COLS} rows={GAUGE_ROWS} cells={paintGauge(nowT(), okRatio, level, gaugeCenter, 'TOOLS')} />
     const isWide = w >= GAUGE_COLS + 16
 
     // SIGNAL PROCESSING table: the latest calls, newest highlighted.
@@ -809,7 +834,7 @@ export const register: Register = on => {
         )}
         {title('SIGNAL', isWorking ? 'RX ▲' : 'IDLE')}
         <Box paddingLeft={1}>
-          <Raster key="wave" columns={waveCols} rows={3} cells={paintWave(0, waveCols, 3, level)} />
+          <Raster key="wave" columns={waveCols} rows={3} cells={paintWave(nowT(), waveCols, 3, level)} />
         </Box>
         {title('SIGNAL PROCESSING', `${tools.length} EVT`)}
         <Text color={C.tealDim} bold> {head}</Text>
@@ -864,7 +889,7 @@ export const register: Register = on => {
           {isWorking ? (blink ? 'SYS ▸ ACTIVE ' : 'SYS ▹ ACTIVE ') : 'SYS ◆ STANDBY'}
         </Text>
         <Text> </Text>
-        <Raster key="bars" columns={bars} rows={1} cells={paintBars(0, bars, level)} />
+        <Raster key="bars" columns={bars} rows={1} cells={paintBars(nowT(), bars, level)} />
         {sep}
         {field('T+', span(turnMs), C.white)}
         {sep}
@@ -885,17 +910,14 @@ export const register: Register = on => {
     if (!segments.some(s => s.kind !== 'md')) return next(e)
 
     const { Box, Text, Markdown } = $.ui.resolve(e)
-    const tick = e.props.onScreen === null ? 0 : await readTick($)
-    const t = (tick * TICK_MS) / 1000
+    // Static: reading the tick here would redraw every reply on screen 4x a second.
     const maxCol = Math.max(12, Math.floor(((e.viewport?.columns ?? 120) - 10) / 3))
 
     const drawTable = (seg: Extract<Segment, { kind: 'table' }>, index: number) => {
       const cols = seg.header.length
       const widths = seg.header.map((h, c) => Math.min(maxCol, Math.max(width(h), ...seg.rows.map(r => width(r[c] ?? '')))))
       const total = widths.reduce((a, b) => a + b, 0) + 3 * (cols - 1)
-      const frame = mix(C.tealDim, C.cyan, wave(t, 2.2, index))
-      // A scan highlight steps down the rows, as on a live readout.
-      const scan = seg.rows.length === 0 ? -1 : Math.floor(tick / 3) % (seg.rows.length + 2)
+      const frame = index % 2 === 0 ? C.teal : C.tealDim
 
       const cellRuns = (cell: string, color: string, bold: boolean) =>
         runs(cell).map(r => (
@@ -927,11 +949,7 @@ export const register: Register = on => {
           <Box flexDirection="column" borderStyle="single" borderColor={frame} paddingX={1}>
             {row(seg.header.map(h => h.toUpperCase()), () => C.cyan, { bold: true, sepColor: C.tealDeep })}
             <Text color={C.tealDeep}>{'━'.repeat(total)}</Text>
-            {seg.rows.map((r, i) =>
-              i === scan
-                ? row(r, () => '#1a0e00', { bg: C.amber, sepColor: '#1a0e00' })
-                : row(r, c => (c === 0 ? C.amber : i % 2 === 0 ? C.rowA : C.rowB), { sepColor: C.tealDeep }),
-            )}
+            {seg.rows.map((r, i) => row(r, c => (c === 0 ? C.amber : i % 2 === 0 ? C.rowA : C.rowB), { sepColor: C.tealDeep }))}
           </Box>
         </Box>
       )
@@ -1001,8 +1019,8 @@ export const register: Register = on => {
   on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
     if (e.surface !== 'terminal') return next(e)
     const row = await next(e)
-    const tools = await read($, toolsAtom)
-    const call = tools.find(x => x.id === e.props.tool_use_id)
+    const done = finished.get(e.props.tool_use_id)
+    const call = done ?? (await read($, toolsAtom)).find(x => x.id === e.props.tool_use_id)
     if (call === undefined) return row
     const { Box, Text } = $.ui.resolve(e)
     const [tag, color] =
@@ -1070,14 +1088,12 @@ export const register: Register = on => {
     )
   })
 
-  // ── Backdrop grid, corner brackets and scan line (fullscreen only) ───────
+  // ── Backdrop grid and corner brackets (fullscreen only) ──────────────────
   on('ui.render', { component: 'Underlay' }, async ($, e, next) => {
     if (e.surface !== 'terminal') return next(e)
     const { Box, Text } = $.ui.resolve(e)
-    const tick = await readTick($)
+    // Static grid: no tick read, so it redraws only on resize.
     const { columns, rows } = e.props
-    const scanRow = tick % (rows + 10)
-    const glowCol = (tick * 2) % (columns + 20)
 
     const glyphAt = (r: number, c: number): [string, string] | null => {
       const last = columns - 1
@@ -1085,7 +1101,6 @@ export const register: Register = on => {
       // Corner brackets.
       if ((r === 0 || r === bottom) && (c < 6 || c > last - 6)) return ['━', C.tealDim]
       if ((c === 0 || c === last) && (r < 3 || r > bottom - 3)) return ['┃', C.tealDim]
-      if (r === scanRow && c % 2 === 0) return ['─', mix(C.grid, C.teal, Math.max(0.15, 1 - Math.abs(c - glowCol) / 24))]
       if (r % 6 === 0 && c % 24 === 0) return ['+', C.tealDeep]
       if (r % 3 === 0 && c % 6 === 0) return ['·', C.grid]
       return null
