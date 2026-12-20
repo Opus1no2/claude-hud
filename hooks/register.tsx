@@ -8,11 +8,14 @@ import { STILLS } from './stills'
 
 // ── Clocks ─────────────────────────────────────────────────────────────────
 // `tick` drives text redraws: 4/s during a turn, 1/s idle (just the clock).
-// Rasters are repainted by blit at 15fps during a turn, and freeze once the
-// idle level has settled.
+// Rasters are repainted by blit, without any redraw: 30fps during a turn, and
+// 8fps at a quarter speed once idle, which moves as far per frame as 30fps does.
+// Only rasters whose cells changed are sent.
 const TICK_MS = 250
-const FRAME_MS = 66
+const FRAME_MS = 33
+const IDLE_FRAME_MS = 125
 const IDLE_LEVEL = 0.18
+const IDLE_SPEED = 0.25
 const PANE = 'hud'
 
 const tickAtom = atom({ plugin: 'hud', key: 'tick' } as const, 0)
@@ -129,10 +132,14 @@ const span = (ms: number) => {
 }
 
 // ── Pixel rasters: half-blocks give two pixels per cell ───────────────────
+// Each raster paints into a canvas kept for its life: no per-frame allocation,
+// colours as integers, and the encoded cells cached until a cell changes, so
+// the frame loop can skip blits that would repaint the same picture.
 const DEFAULT = 0x01000000
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
-function base64(words: Uint32Array): string {
-  const bytes = new Uint8Array(words.buffer)
+function base64(bytes: Uint8Array): string {
+  const native = (bytes as Uint8Array & { toBase64?: () => string }).toBase64
+  if (typeof native === 'function') return native.call(bytes)
   let out = ''
   for (let i = 0; i < bytes.length; i += 3) {
     const a = bytes[i] ?? 0
@@ -146,6 +153,23 @@ function base64(words: Uint32Array): string {
   return out
 }
 
+// Integer colour lerp, rounding each channel as `mix` does.
+function mixI(a: number, b: number, t: number): number {
+  const k = t < 0 ? 0 : t > 1 ? 1 : t
+  const r = Math.round(((a >> 16) & 255) + (((b >> 16) & 255) - ((a >> 16) & 255)) * k)
+  const g = Math.round(((a >> 8) & 255) + (((b >> 8) & 255) - ((a >> 8) & 255)) * k)
+  const bl = Math.round((a & 255) + ((b & 255) - (a & 255)) * k)
+  return (r << 16) | (g << 8) | bl
+}
+// Colour animation in steps: a cell's colour changes a few times as the sweep
+// passes instead of every frame, which is what the terminal pays for.
+const COLOR_STEPS = 6
+const step = (x: number) => Math.round(x * COLOR_STEPS) / COLOR_STEPS
+const P = {
+  cyan: num(C.cyan), teal: num(C.teal), tealDim: num(C.tealDim), tealDeep: num(C.tealDeep), grid: num(C.grid),
+  amber: num(C.amber), amberDim: num(C.amberDim), magenta: num(C.magenta), violet: num(C.violet), white: num(C.white),
+}
+
 // Two layers per cell: half-block pixels (two per cell, two colors) for fills,
 // and braille dots (2×4 per cell, one color) for crisp lines. Text wins, then
 // fills, then dots.
@@ -156,30 +180,48 @@ const BRAILLE_BIT = [
   [0x40, 0x80],
 ]
 
-class Pixels {
-  px: Int32Array
-  dots: Uint8Array
-  dotColor: Int32Array
-  text = new Map<number, [number, number]>()
+class Canvas {
   readonly rows: number
+  readonly px: Int32Array
+  readonly dots: Uint8Array
+  readonly dotColor: Int32Array
+  readonly textCp: Int32Array
+  readonly textFg: Int32Array
+  readonly words: Uint32Array
+  readonly bytes: Uint8Array
+  private encoded = ''
   constructor(readonly w: number, readonly h: number) {
     this.rows = Math.ceil(h / 2)
-    this.px = new Int32Array(w * h).fill(-1)
-    this.dots = new Uint8Array(w * this.rows)
-    this.dotColor = new Int32Array(w * this.rows).fill(-1)
+    const n = w * this.rows
+    this.px = new Int32Array(w * h)
+    this.dots = new Uint8Array(n)
+    this.dotColor = new Int32Array(n)
+    this.textCp = new Int32Array(n).fill(-1)
+    this.textFg = new Int32Array(n)
+    // Filled with a value no cell packs to, so the first pack always encodes.
+    this.words = new Uint32Array(n * 3).fill(0xffffffff)
+    this.bytes = new Uint8Array(this.words.buffer)
   }
-  /** A half-block pixel: x in [0, w), y in [0, h). */
-  set(x: number, y: number, color: number) {
-    if (x >= 0 && y >= 0 && x < this.w && y < this.h) this.px[y * this.w + x] = color
+  clear() {
+    this.px.fill(-1)
+    this.dots.fill(0)
+    this.dotColor.fill(-1)
   }
-  /** A braille dot: x in [0, 2w), y in [0, 4·rows). The cell takes the last color drawn. */
-  dot(x: number, y: number, color: number) {
+  /** A braille dot as (cell << 8 | bit), or -1 off the canvas: x in [0, 2w), y in [0, 4·rows). */
+  dotCell(x: number, y: number): number {
     const xi = Math.round(x)
     const yi = Math.round(y)
-    if (xi < 0 || yi < 0 || xi >= this.w * 2 || yi >= this.rows * 4) return
-    const cell = (yi >> 2) * this.w + (xi >> 1)
-    this.dots[cell] = (this.dots[cell] ?? 0) | (BRAILLE_BIT[yi & 3]?.[xi & 1] ?? 0)
-    this.dotColor[cell] = color
+    if (xi < 0 || yi < 0 || xi >= this.w * 2 || yi >= this.rows * 4) return -1
+    return (((yi >> 2) * this.w + (xi >> 1)) << 8) | BRAILLE_BIT[yi & 3]![xi & 1]!
+  }
+  /** Lights a dotCell; the cell takes the last color drawn. */
+  lightCell(c: number, color: number) {
+    if (c < 0) return
+    this.dots[c >> 8]! |= c & 255
+    this.dotColor[c >> 8] = color
+  }
+  dot(x: number, y: number, color: number) {
+    this.lightCell(this.dotCell(x, y), color)
   }
   /** A braille line between two dot positions. */
   line(x0: number, y0: number, x1: number, y1: number, color: number) {
@@ -187,128 +229,210 @@ class Pixels {
     for (let i = 0; i <= steps; i++) this.dot(x0 + ((x1 - x0) * i) / steps, y0 + ((y1 - y0) * i) / steps, color)
   }
   label(col: number, row: number, s: string, color: number) {
-    ;[...s].forEach((ch, i) => this.text.set(row * this.w + col + i, [ch.codePointAt(0) ?? 32, color]))
+    let i = 0
+    for (const ch of s) {
+      this.textCp[row * this.w + col + i] = ch.codePointAt(0) ?? 32
+      this.textFg[row * this.w + col + i] = color
+      i++
+    }
   }
-  encode(): string {
-    const words = new Uint32Array(this.w * this.rows * 3)
+  /** The cells as Raster `cells`: re-encoded only when a cell changed since the last call. */
+  cells(): string {
+    const { w, h, px, dots, dotColor, textCp, textFg, words } = this
+    let changed = false
     for (let r = 0; r < this.rows; r++) {
-      for (let c = 0; c < this.w; c++) {
-        const i = r * this.w + c
-        const top = this.px[2 * r * this.w + c] ?? -1
-        const bot = 2 * r + 1 < this.h ? (this.px[(2 * r + 1) * this.w + c] ?? -1) : -1
-        const over = this.text.get(i)
-        const bits = this.dots[i] ?? 0
+      for (let c = 0; c < w; c++) {
+        const i = r * w + c
+        const top = px[2 * r * w + c]!
+        const bot = 2 * r + 1 < h ? px[(2 * r + 1) * w + c]! : -1
         let cp = 0x20
         let fg = DEFAULT
         let bg = DEFAULT
-        if (over !== undefined) [cp, fg] = over
-        else if (top >= 0 && bot >= 0) [cp, fg, bg] = [0x2580, top, bot]
-        else if (top >= 0) [cp, fg] = [0x2580, top]
-        else if (bot >= 0) [cp, fg] = [0x2584, bot]
-        else if (bits !== 0) [cp, fg] = [0x2800 + bits, this.dotColor[i] ?? DEFAULT]
-        words[i * 3] = cp
-        words[i * 3 + 1] = fg
-        words[i * 3 + 2] = bg
+        if (textCp[i]! >= 0) {
+          cp = textCp[i]!
+          fg = textFg[i]!
+        } else if (top >= 0 && bot >= 0) {
+          cp = 0x2580
+          fg = top
+          bg = bot
+        } else if (top >= 0) {
+          cp = 0x2580
+          fg = top
+        } else if (bot >= 0) {
+          cp = 0x2584
+          fg = bot
+        } else if (dots[i] !== 0) {
+          cp = 0x2800 + dots[i]!
+          fg = dotColor[i]!
+        }
+        const j = i * 3
+        if (words[j] !== cp || words[j + 1] !== fg || words[j + 2] !== bg) {
+          words[j] = cp
+          words[j + 1] = fg
+          words[j + 2] = bg
+          changed = true
+        }
       }
     }
-    return base64(words)
+    if (changed) this.encoded = base64(this.bytes)
+    return this.encoded
   }
 }
 
 // Radial status gauge: braille tick ring lit by a rotating sweep, a filled
-// value arc, a dashed braille inner ring, readout inside.
+// value arc, a dashed braille inner ring, readout inside. Its geometry is
+// worked out once.
 const GAUGE_COLS = 22
 const GAUGE_ROWS = 11
-function paintGauge(t: number, value: number, level: number, center: string, label: string): string {
-  const p = new Pixels(GAUGE_COLS, GAUGE_ROWS * 2)
-  // Half-block units: one per column, two per row. Dots are twice as fine.
+const gaugeCanvas = new Canvas(GAUGE_COLS, GAUGE_ROWS * 2)
+const gaugeRing = (() => {
   const cx = GAUGE_COLS / 2
   const cy = GAUGE_ROWS
-  const sweep = (t * (0.15 + 0.5 * level)) % 1
-  const lit = (frac: number) => {
-    // How far behind the sweep, as a fading trail.
-    const behind = (sweep - frac + 1) % 1
-    return behind < 0.18 ? 1 - behind / 0.18 : 0
-  }
-
-  for (let y = 0; y < p.h; y++) {
-    for (let x = 0; x < p.w; x++) {
+  const idx: number[] = []
+  const frac: number[] = []
+  for (let y = 0; y < gaugeCanvas.h; y++) {
+    for (let x = 0; x < gaugeCanvas.w; x++) {
       const dx = x + 0.5 - cx
       const dy = y + 0.5 - cy
       const d = Math.hypot(dx, dy)
       if (d < 7 || d >= 9.1) continue
-      let frac = Math.atan2(dx, -dy) / (2 * Math.PI)
-      if (frac < 0) frac += 1
-      const base = frac <= value ? mix(C.amberDim, C.amber, 0.4 + 0.6 * frac) : C.tealDeep
-      p.set(x, y, num(mix(base, C.white, lit(frac) * (0.25 + 0.5 * level))))
+      let f = Math.atan2(dx, -dy) / (2 * Math.PI)
+      if (f < 0) f += 1
+      idx.push(y * gaugeCanvas.w + x)
+      frac.push(f)
     }
   }
+  return { idx: Int32Array.from(idx), frac: Float64Array.from(frac), base: new Int32Array(idx.length), baseFor: NaN }
+})()
+// Tick ring: 60 radial ticks, every fifth longer, as lists of dot cells.
+const gaugeTicks = Array.from({ length: 60 }, (_, k) => {
+  const cx = GAUGE_COLS / 2
+  const cy = GAUGE_ROWS
+  const a = (k / 60) * 2 * Math.PI
+  const r0 = k % 5 === 0 ? 9.6 : 10.1
+  const r1 = 10.8
+  const x0 = 2 * (cx + Math.sin(a) * r0) - 0.5
+  const y0 = 2 * (cy - Math.cos(a) * r0) - 0.5
+  const x1 = 2 * (cx + Math.sin(a) * r1) - 0.5
+  const y1 = 2 * (cy - Math.cos(a) * r1) - 0.5
+  const steps = Math.max(1, Math.ceil(Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0))))
+  const cells: number[] = []
+  for (let i = 0; i <= steps; i++) cells.push(gaugeCanvas.dotCell(x0 + ((x1 - x0) * i) / steps, y0 + ((y1 - y0) * i) / steps))
+  return Int32Array.from(cells)
+})
+const gaugeInner = Int32Array.from({ length: 160 }, (_, i) => {
+  const a = (i / 160) * 2 * Math.PI
+  return gaugeCanvas.dotCell(2 * (GAUGE_COLS / 2 + Math.sin(a) * 6) - 0.5, 2 * (GAUGE_ROWS - Math.cos(a) * 6) - 0.5)
+})
+let gaugeLabelKey = ''
 
-  // Tick ring: 60 radial ticks, every fifth longer.
+function paintGauge(t: number, value: number, level: number, center: string, label: string): string {
+  const p = gaugeCanvas
+  const ring = gaugeRing
+  p.clear()
+  if (value !== ring.baseFor) {
+    for (let i = 0; i < ring.frac.length; i++) {
+      const f = ring.frac[i]!
+      ring.base[i] = f <= value ? mixI(P.amberDim, P.amber, 0.4 + 0.6 * f) : P.tealDeep
+    }
+    ring.baseFor = value
+  }
+  const sweep = (t * (0.15 + 0.5 * level)) % 1
+  // How far behind the sweep, as a fading trail.
+  const lit = (frac: number) => {
+    const behind = (sweep - frac + 1) % 1
+    return behind < 0.18 ? step(1 - behind / 0.18) : 0
+  }
+  const amount = 0.25 + 0.5 * level
+  for (let i = 0; i < ring.frac.length; i++) {
+    const glow = lit(ring.frac[i]!)
+    p.px[ring.idx[i]!] = glow === 0 ? ring.base[i]! : mixI(ring.base[i]!, P.white, glow * amount)
+  }
   for (let k = 0; k < 60; k++) {
-    const frac = k / 60
-    const a = frac * 2 * Math.PI
-    const r0 = k % 5 === 0 ? 9.6 : 10.1
-    const r1 = 10.8
-    const glow = lit(frac)
-    const color = num(glow > 0 ? mix(C.teal, C.white, glow * 0.9) : k % 5 === 0 ? C.teal : C.tealDim)
-    p.line(
-      2 * (cx + Math.sin(a) * r0) - 0.5, 2 * (cy - Math.cos(a) * r0) - 0.5,
-      2 * (cx + Math.sin(a) * r1) - 0.5, 2 * (cy - Math.cos(a) * r1) - 0.5,
-      color,
-    )
+    const glow = lit(k / 60)
+    const color = glow > 0 ? mixI(P.teal, P.white, glow * 0.9) : k % 5 === 0 ? P.teal : P.tealDim
+    const cells = gaugeTicks[k]!
+    for (let j = 0; j < cells.length; j++) p.lightCell(cells[j]!, color)
   }
-
   // Dashed inner ring that breathes.
-  const ring = num(mix(C.tealDeep, C.teal, wave(t, 2)))
+  const ringColor = mixI(P.tealDeep, P.teal, step(wave(t, 2)))
   for (let i = 0; i < 160; i++) {
-    const frac = i / 160
-    if (Math.floor(frac * 24 + t * 0.5) % 2 === 1) continue
-    const a = frac * 2 * Math.PI
-    p.dot(2 * (cx + Math.sin(a) * 6) - 0.5, 2 * (cy - Math.cos(a) * 6) - 0.5, ring)
+    if (Math.floor((i / 160) * 24 + t * 0.5) % 2 === 1) continue
+    p.lightCell(gaugeInner[i]!, ringColor)
   }
-
-  p.label(Math.floor(cx - label.length / 2), 4, label, num(C.tealDim))
-  p.label(Math.floor(cx - center.length / 2), 6, center, num(level > 0.5 ? C.amber : C.cyan))
-  return p.encode()
+  const key = `${label}|${center}|${level > 0.5}`
+  if (key !== gaugeLabelKey) {
+    const cx = GAUGE_COLS / 2
+    p.textCp.fill(-1)
+    p.label(Math.floor(cx - label.length / 2), 4, label, P.tealDim)
+    p.label(Math.floor(cx - center.length / 2), 6, center, level > 0.5 ? P.amber : P.cyan)
+    gaugeLabelKey = key
+  }
+  return p.cells()
 }
 
 // Oscilloscope in braille: a fine magenta→violet→cyan trace over a dotted
-// baseline, louder while a turn runs.
+// baseline, louder while a turn runs. One canvas per width.
+const waveCanvases = new Map<number, { p: Canvas; colors: Int32Array }>()
 function paintWave(t: number, cols: number, rows: number, level: number): string {
-  const p = new Pixels(cols, rows * 2)
   const W = cols * 2
   const H = rows * 4
+  let entry = waveCanvases.get(cols * 64 + rows)
+  if (entry === undefined) {
+    const colors = new Int32Array(W)
+    for (let x = 0; x < W; x++) {
+      const u = W > 1 ? x / (W - 1) : 0
+      colors[x] = u < 0.5 ? mixI(P.magenta, P.violet, u * 2) : mixI(P.violet, P.cyan, (u - 0.5) * 2)
+    }
+    entry = { p: new Canvas(cols, rows * 2), colors }
+    if (waveCanvases.size >= 8) waveCanvases.clear()
+    waveCanvases.set(cols * 64 + rows, entry)
+  }
+  const { p, colors } = entry
+  p.clear()
   const mid = (H - 1) / 2
-  const grid = num(C.grid)
-  for (let x = 0; x < W; x += 4) p.dot(x, mid, grid)
-  let prev: [number, number] | null = null
+  for (let x = 0; x < W; x += 4) p.dot(x, mid, P.grid)
+  let px = 0
+  let py = 0
   for (let x = 0; x < W; x++) {
     const u = W > 1 ? x / (W - 1) : 0
     const env = 0.35 + 0.65 * Math.sin(Math.PI * u)
     const xs = x / 2
     const v = 0.55 * Math.sin(xs * 0.42 + t * 7) + 0.3 * Math.sin(xs * 0.17 - t * 3.3) + 0.15 * Math.sin(xs * 1.3 + t * 11)
     const y = mid + v * env * (0.15 + 0.85 * level) * (H / 2 - 0.5)
-    const color = num(u < 0.5 ? mix(C.magenta, C.violet, u * 2) : mix(C.violet, C.cyan, (u - 0.5) * 2))
-    if (prev === null) p.dot(x, y, color)
-    else p.line(prev[0], prev[1], x, y, color)
-    prev = [x, y]
+    if (x === 0) p.dot(x, y, colors[x]!)
+    else p.line(px, py, x, y, colors[x]!)
+    px = x
+    py = y
   }
-  return p.encode()
+  return p.cells()
 }
 
 // One-row equalizer for the status strip.
 const BARS = [0x2581, 0x2582, 0x2583, 0x2584, 0x2585, 0x2586, 0x2587, 0x2588]
+const BAR_COLOR = Int32Array.from({ length: 8 }, (_, h) => (h > 5 ? P.amber : mixI(P.tealDeep, P.teal, h / 5)))
+const barCanvases = new Map<number, { words: Uint32Array; encoded: string }>()
 function paintBars(t: number, cols: number, level: number): string {
-  const words = new Uint32Array(cols * 3)
+  let entry = barCanvases.get(cols)
+  if (entry === undefined) {
+    entry = { words: new Uint32Array(cols * 3).fill(0xffffffff), encoded: '' }
+    if (barCanvases.size >= 8) barCanvases.clear()
+    barCanvases.set(cols, entry)
+  }
+  const { words } = entry
+  let changed = false
   for (let x = 0; x < cols; x++) {
     const v = wave(t, 5 + (x % 3), x * 1.7) * 0.6 + wave(t, 2.3, x * 0.5) * 0.4
     const h = Math.max(0, Math.min(7, Math.round(v * level * 7)))
-    words[x * 3] = BARS[h] ?? 0x2581
-    words[x * 3 + 1] = num(h > 5 ? C.amber : mix(C.tealDeep, C.teal, h / 5))
-    words[x * 3 + 2] = DEFAULT
+    if (words[x * 3] !== BARS[h]) {
+      words[x * 3] = BARS[h]!
+      words[x * 3 + 1] = BAR_COLOR[h]!
+      words[x * 3 + 2] = DEFAULT
+      changed = true
+    }
   }
-  return base64(words)
+  if (changed) entry.encoded = base64(new Uint8Array(words.buffer))
+  return entry.encoded
 }
 
 // ── Markdown table parsing ─────────────────────────────────────────────────
@@ -479,20 +603,69 @@ function contextGaugeSvg(pct: number | null, window: number | null, isWorking: b
 </svg>`
 }
 
+// ── Frame loop ─────────────────────────────────────────────────────────────
+// Module state, as the frame loop's functions take `$`; a reload starts it over.
+// Rasters drawn this load, repainted by the frame loop until one is unmounted.
+// `last` is what the raster shows; `pending` holds its next blit until this one lands.
+type LiveRaster = { requestId: string; key: string; paint: (t: number) => string; last: string; pending: boolean }
+const live = new Map<string, LiveRaster>()
+const track = (id: string, requestId: string, key: string, paint: (t: number) => string): string => {
+  const cells = paint(phase)
+  const had = live.get(id)
+  live.set(id, { requestId, key, paint, last: cells, pending: had?.pending ?? false })
+  return cells
+}
+
+let level = 0.2
+let isWorkingNow = false
+let lastFrameAt = Date.now()
+// Animation time: advances with the wall clock, at a quarter speed idle, eased with the level. A redraw paints
+// at it too, so a redraw shows the frame already on screen instead of jumping.
+let phase = 0
+let frames: { cancel(): void } | undefined
+let frameMs = 0
+// Finished tool calls, so their rows stop reading (and redrawing on) the tools atom; and those still running.
+const finished = new Map<string, Pick<ToolEntry, 'ms' | 'state'>>()
+const running = new Set<string>()
+
+function frame($: EngineInterface) {
+  // Motion follows the wall clock, so a dropped frame skips ahead
+  // instead of slowing the animation down.
+  const nowMs = Date.now()
+  const dt = Math.min(0.25, (nowMs - lastFrameAt) / 1000)
+  lastFrameAt = nowMs
+  level += ((isWorkingNow ? 1 : IDLE_LEVEL) - level) * (1 - Math.exp(-dt * 2.5))
+  const busy = Math.max(0, Math.min(1, (level - IDLE_LEVEL) / (1 - IDLE_LEVEL)))
+  phase += dt * (IDLE_SPEED + (1 - IDLE_SPEED) * busy)
+  if (!isWorkingNow && busy < 0.01 && frameMs !== IDLE_FRAME_MS) runFrames($, IDLE_FRAME_MS)
+  for (const [id, r] of live) {
+    if (r.pending) continue
+    const cells = r.paint(phase)
+    if (cells === r.last) continue
+    r.pending = true
+    void $.ui
+      .blit({ requestId: r.requestId, key: r.key, cells })
+      .then(res => {
+        if ('deny' in res && res.deny !== undefined) live.delete(id)
+        else r.last = cells
+      })
+      .catch(() => live.delete(id))
+      .finally(() => {
+        r.pending = false
+      })
+  }
+}
+function runFrames($: EngineInterface, ms: number) {
+  if (frames !== undefined && frameMs === ms) return
+  frames?.cancel()
+  frameMs = ms
+  frames = $.clock.every(ms, () => frame($))
+}
+
 export const register: Register = on => {
   // Near-black, the darkest of the horizon's sky: the panel's gauges light up against it as the stars do.
   const paneLook = { id: PANE, title: 'SYS.HUD', backgroundColor: 'transparent' }
 
-  // Rasters drawn this load, repainted by the frame loop until one is unmounted.
-  const live = new Map<string, { requestId: string; key: string; paint: (t: number) => string }>()
-  let level = 0.2
-  let isWorkingNow = false
-  const startedAt = Date.now()
-  let lastFrameAt = startedAt
-  let inFlight = false
-  const nowT = () => (Date.now() - startedAt) / 1000
-  // Finished tool calls, so their rows stop reading (and redrawing on) the tools atom.
-  const finished = new Map<string, Pick<ToolEntry, 'ms' | 'state'>>()
   // While a turn runs, the desktop pane's turn clock redraws once a second.
   let turnClock: { cancel(): void } | undefined
 
@@ -521,27 +694,11 @@ export const register: Register = on => {
     }
     void $.ui.open(paneLook)
 
-    $.clock.every(FRAME_MS, () => {
-      // Motion follows the wall clock, so a dropped frame skips ahead
-      // instead of slowing the animation down.
-      const nowMs = Date.now()
-      const dt = Math.min(0.25, (nowMs - lastFrameAt) / 1000)
-      lastFrameAt = nowMs
-      level += ((isWorkingNow ? 1 : IDLE_LEVEL) - level) * (1 - Math.exp(-dt * 2.5))
-      const settled = !isWorkingNow && level - IDLE_LEVEL < 0.005
-      if (settled || inFlight || live.size === 0) return
-      inFlight = true
-      const t = (nowMs - startedAt) / 1000
-      void Promise.all(
-        [...live.entries()].map(([id, r]) =>
-          $.ui.blit({ requestId: r.requestId, key: r.key, cells: r.paint(t) }).then(res => {
-            if ('deny' in res && res.deny !== undefined) live.delete(id)
-          }),
-        ),
-      ).finally(() => {
-        inFlight = false
-      })
-    })
+    // Rows the transcript drew before this load keep their tags without watching the tools atom.
+    for (const x of await read($, toolsAtom).catch(() => [] as ToolEntry[]))
+      if (x.state !== 'RUN') finished.set(x.id, { ms: x.ms, state: x.state })
+    lastFrameAt = Date.now()
+    runFrames($, FRAME_MS)
     return next(e)
   })
 
@@ -568,6 +725,7 @@ export const register: Register = on => {
   on('prompt.submit', async ($, e, next) => {
     isWorkingNow = true
     tickBusy = true
+    runFrames($, FRAME_MS)
     await update($, workingAtom, () => true)
     turnClock?.cancel()
     turnClock = $.clock.every(1000, () => {
@@ -593,10 +751,12 @@ export const register: Register = on => {
   on('tool.call', async ($, e, next) => {
     const started = Date.now()
     const entry: ToolEntry = { id: e.tool_use_id, tool: e.tool, target: targetOf(e), ms: null, state: 'RUN', at: started }
+    running.add(entry.id)
     await update($, toolsAtom, list => [...list, entry].slice(-50)).catch(() => undefined)
     const ran = await next(e)
     const failed = ran.deny !== undefined || ran.isError === true
     finished.set(entry.id, { ms: Date.now() - started, state: failed ? 'ERR' : 'OK' })
+    running.delete(entry.id)
     if (finished.size > 2000) finished.delete(finished.keys().next().value as string)
     await update($, toolsAtom, list =>
       list.map(one => (one.id === entry.id ? { ...one, ms: Date.now() - started, state: failed ? 'ERR' : 'OK' } : one)),
@@ -766,13 +926,9 @@ export const register: Register = on => {
     const turnMs = turn.startedAt === null ? 0 : (turn.endedAt ?? now) - turn.startedAt
     const gaugeCenter = String(tools.length).padStart(2, '0')
 
-    live.set(`${e.requestId}:gauge`, {
-      requestId: e.requestId,
-      key: 'gauge',
-      paint: t => paintGauge(t, okRatio, level, gaugeCenter, 'TOOLS'),
-    })
+    const gaugeCells = track(`${e.requestId}:gauge`, e.requestId, 'gauge', t => paintGauge(t, okRatio, level, gaugeCenter, 'TOOLS'))
     const waveCols = Math.max(10, w - 2)
-    live.set(`${e.requestId}:wave`, { requestId: e.requestId, key: 'wave', paint: t => paintWave(t, waveCols, 3, level) })
+    const waveCells = track(`${e.requestId}:wave`, e.requestId, 'wave', t => paintWave(t, waveCols, 3, level))
 
     const title = (label: string, right = '') => (
       <Box flexDirection="row" width={w}>
@@ -800,7 +956,7 @@ export const register: Register = on => {
       </Box>
     )
 
-    const gauge = <Raster key="gauge" columns={GAUGE_COLS} rows={GAUGE_ROWS} cells={paintGauge(nowT(), okRatio, level, gaugeCenter, 'TOOLS')} />
+    const gauge = <Raster key="gauge" columns={GAUGE_COLS} rows={GAUGE_ROWS} cells={gaugeCells} />
     const isWide = w >= GAUGE_COLS + 16
 
     // SIGNAL PROCESSING table: the latest calls, newest highlighted.
@@ -834,7 +990,7 @@ export const register: Register = on => {
         )}
         {title('SIGNAL', isWorking ? 'RX ▲' : 'IDLE')}
         <Box paddingLeft={1}>
-          <Raster key="wave" columns={waveCols} rows={3} cells={paintWave(nowT(), waveCols, 3, level)} />
+          <Raster key="wave" columns={waveCols} rows={3} cells={waveCells} />
         </Box>
         {title('SIGNAL PROCESSING', `${tools.length} EVT`)}
         <Text color={C.tealDim} bold> {head}</Text>
@@ -874,7 +1030,7 @@ export const register: Register = on => {
     const blink = tick % 4 < 2
     const bars = 16
 
-    live.set(`${e.requestId}:bars`, { requestId: e.requestId, key: 'bars', paint: t => paintBars(t, bars, level) })
+    const barCells = track(`${e.requestId}:bars`, e.requestId, 'bars', t => paintBars(t, bars, level))
 
     const sep = <Text color={C.tealDeep}> │ </Text>
     const field = (label: string, value: string, color: string) => [
@@ -889,7 +1045,7 @@ export const register: Register = on => {
           {isWorking ? (blink ? 'SYS ▸ ACTIVE ' : 'SYS ▹ ACTIVE ') : 'SYS ◆ STANDBY'}
         </Text>
         <Text> </Text>
-        <Raster key="bars" columns={bars} rows={1} cells={paintBars(nowT(), bars, level)} />
+        <Raster key="bars" columns={bars} rows={1} cells={barCells} />
         {sep}
         {field('T+', span(turnMs), C.white)}
         {sep}
@@ -1019,8 +1175,17 @@ export const register: Register = on => {
   on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
     if (e.surface !== 'terminal') return next(e)
     const row = await next(e)
-    const done = finished.get(e.props.tool_use_id)
-    const call = done ?? (await read($, toolsAtom)).find(x => x.id === e.props.tool_use_id)
+    // Only a row whose call is running reads the tools atom (and so redraws on every tool call); a finished one
+    // draws from `finished`, and one from before this load from its own props.
+    const id = e.props.tool_use_id
+    const watch = !finished.has(id) && (e.props.isRunning || running.has(id))
+    const call: Pick<ToolEntry, 'ms' | 'state'> | undefined =
+      finished.get(id) ??
+      (watch
+        ? (await read($, toolsAtom)).find(x => x.id === id)
+        : e.props.isRunning
+          ? undefined
+          : { ms: null, state: e.props.isErrored ? 'ERR' : 'OK' })
     if (call === undefined) return row
     const { Box, Text } = $.ui.resolve(e)
     const [tag, color] =
