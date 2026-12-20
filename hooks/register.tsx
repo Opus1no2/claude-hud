@@ -161,10 +161,9 @@ function mixI(a: number, b: number, t: number): number {
   const bl = Math.round((a & 255) + ((b & 255) - (a & 255)) * k)
   return (r << 16) | (g << 8) | bl
 }
-// Colour animation in steps: a cell's colour changes a few times as the sweep
-// passes instead of every frame, which is what the terminal pays for.
+// Colour animation in steps: a cell's colour changes a few times as a strand
+// turns instead of every frame, which is what the terminal pays for.
 const COLOR_STEPS = 6
-const step = (x: number) => Math.round(x * COLOR_STEPS) / COLOR_STEPS
 const P = {
   cyan: num(C.cyan), teal: num(C.teal), tealDim: num(C.tealDim), tealDeep: num(C.tealDeep), grid: num(C.grid),
   amber: num(C.amber), amberDim: num(C.amberDim), magenta: num(C.magenta), violet: num(C.violet), white: num(C.white),
@@ -279,144 +278,77 @@ class Canvas {
   }
 }
 
-// Radial status gauge: braille tick ring lit by a rotating sweep, a filled
-// value arc, a dashed braille inner ring, readout inside. Its geometry is
-// worked out once.
-const GAUGE_COLS = 22
-const GAUGE_ROWS = 11
-const gaugeCanvas = new Canvas(GAUGE_COLS, GAUGE_ROWS * 2)
-// The value ring, in two parts: cells it covers whole are two half-block
-// pixels each; cells on its inner and outer edges, which it covers only in
-// part, are braille dots lit where they fall inside it. The edge then curves
-// at braille resolution (2×4 per cell) instead of half-block (1×2).
-const RING_IN = 7
-const RING_OUT = 9.1
-const gaugeRing = (() => {
-  const cx = GAUGE_COLS / 2
-  const cy = GAUGE_ROWS
-  const inRing = (x: number, y: number) => {
-    const d = Math.hypot(x - cx, y - cy)
-    return d >= RING_IN && d < RING_OUT
+// Double helix: two braille strands twisting past each other, rungs between
+// them. Depth is shading: each strand brightens as it turns toward you and
+// dims behind, and the back half is drawn first so the front crosses over it.
+// Rungs light amber left to right in proportion to the calls that succeeded.
+// One canvas, palette and geometry per size.
+const HELIX_ROWS = 8
+const HELIX_TURN = 34 // dots per full turn
+const HELIX_SPIN = 3.2 // radians per unit of animation time
+const HELIX_RUNG = 6 // dots between rungs
+const SHADES = COLOR_STEPS + 1
+type Helix = { p: Canvas; shade: Int32Array; rungOk: Int32Array; rungIdle: Int32Array; strandA: Float64Array; strandB: Float64Array }
+const helixCanvases = new Map<number, Helix>()
+function helixFor(cols: number, rows: number): Helix {
+  const key = cols * 64 + rows
+  const hit = helixCanvases.get(key)
+  if (hit !== undefined) return hit
+  const W = cols * 2
+  // shade[(s * W + x) * SHADES + k]: strand s's colour at x, k steps toward you.
+  const shade = new Int32Array(2 * W * SHADES)
+  for (let x = 0; x < W; x++) {
+    const u = W > 1 ? x / (W - 1) : 0
+    const bases = [mixI(P.magenta, P.violet, u), mixI(P.teal, P.cyan, u)]
+    for (let s = 0; s < 2; s++)
+      for (let k = 0; k < SHADES; k++) shade[(s * W + x) * SHADES + k] = mixI(P.tealDeep, bases[s]!, 0.3 + (0.7 * k) / COLOR_STEPS)
   }
-  const fracAt = (x: number, y: number) => {
-    const f = Math.atan2(x - cx, -(y - cy)) / (2 * Math.PI)
-    return f < 0 ? f + 1 : f
+  const rungOk = Int32Array.from({ length: SHADES }, (_, k) => mixI(P.amberDim, P.amber, k / COLOR_STEPS))
+  const rungIdle = Int32Array.from({ length: SHADES }, (_, k) => mixI(P.grid, P.tealDim, k / COLOR_STEPS))
+  const made = { p: new Canvas(cols, rows * 2), shade, rungOk, rungIdle, strandA: new Float64Array(W), strandB: new Float64Array(W) }
+  if (helixCanvases.size >= 8) helixCanvases.clear()
+  helixCanvases.set(key, made)
+  return made
+}
+
+function paintHelix(t: number, cols: number, rows: number, okRatio: number): string {
+  const hx = helixFor(cols, rows)
+  const { p, shade, rungOk, rungIdle, strandA, strandB } = hx
+  const W = cols * 2
+  const H = rows * 4
+  const mid = (H - 1) / 2
+  const amp = H / 2 - 1.5
+  const k = (2 * Math.PI) / HELIX_TURN
+  const spin = t * HELIX_SPIN
+  p.clear()
+  for (let x = 0; x < W; x++) {
+    const a = x * k + spin
+    strandA[x] = a
+    strandB[x] = a + Math.PI
   }
-  const idx: number[] = []
-  const frac: number[] = []
-  const edgeCell: number[] = []
-  const edgeBits: number[] = []
-  const edgeFrac: number[] = []
-  for (let r = 0; r < GAUGE_ROWS; r++) {
-    for (let c = 0; c < GAUGE_COLS; c++) {
-      // The cell's eight braille dots, in half-block pixel units.
-      let bits = 0
-      for (let j = 0; j < 4; j++)
-        for (let i = 0; i < 2; i++) if (inRing(c + 0.25 + 0.5 * i, 2 * r + 0.25 + 0.5 * j)) bits |= BRAILLE_BIT[j]![i]!
-      if (bits === 0xff) {
-        for (const y of [2 * r, 2 * r + 1]) {
-          idx.push(y * GAUGE_COLS + c)
-          frac.push(fracAt(c + 0.5, y + 0.5))
-        }
-      } else if (bits !== 0) {
-        edgeCell.push(r * GAUGE_COLS + c)
-        edgeBits.push(bits)
-        edgeFrac.push(fracAt(c + 0.5, 2 * r + 1))
+  // Rungs, behind both strands: dashed, brighter when facing you.
+  const rungs = Math.floor((W - 1) / HELIX_RUNG) + 1
+  for (let i = 0; i < rungs; i++) {
+    const x = i * HELIX_RUNG
+    const a = strandA[x]!
+    const y0 = mid + Math.sin(a) * amp
+    const y1 = mid - Math.sin(a) * amp
+    const face = Math.round(Math.abs(Math.cos(a)) * COLOR_STEPS)
+    const color = (i + 0.5) / rungs <= okRatio ? rungOk[face]! : rungIdle[face]!
+    for (let y = Math.min(y0, y1) + 2; y <= Math.max(y0, y1) - 2; y += 2) p.dot(x, y, color)
+  }
+  // Strands: the half turned away first, then the half toward you over it.
+  for (const front of [false, true]) {
+    for (let s = 0; s < 2; s++) {
+      const angles = s === 0 ? strandA : strandB
+      for (let x = 1; x < W; x++) {
+        const a = angles[x]!
+        const depth = Math.cos(a)
+        if (depth >= 0 !== front) continue
+        const color = shade[(s * W + x) * SHADES + Math.round(((depth + 1) / 2) * COLOR_STEPS)]!
+        p.line(x - 1, mid + Math.sin(angles[x - 1]!) * amp, x, mid + Math.sin(a) * amp, color)
       }
     }
-  }
-  return {
-    idx: Int32Array.from(idx),
-    frac: Float64Array.from(frac),
-    base: new Int32Array(idx.length),
-    edgeCell: Int32Array.from(edgeCell),
-    edgeBits: Uint8Array.from(edgeBits),
-    edgeFrac: Float64Array.from(edgeFrac),
-    edgeBase: new Int32Array(edgeCell.length),
-    // Cells the ring draws, whole or edge: the ticks and inner ring keep out of them, so no cell mixes two colours.
-    owned: (() => {
-      const owned = new Uint8Array(GAUGE_COLS * GAUGE_ROWS)
-      for (const i of idx) owned[Math.floor(i / GAUGE_COLS / 2) * GAUGE_COLS + (i % GAUGE_COLS)] = 1
-      for (const i of edgeCell) owned[i] = 1
-      return owned
-    })(),
-    baseFor: NaN,
-  }
-})()
-// Tick ring: 60 radial ticks, every fifth longer, as lists of dot cells.
-const gaugeTicks = Array.from({ length: 60 }, (_, k) => {
-  const cx = GAUGE_COLS / 2
-  const cy = GAUGE_ROWS
-  const a = (k / 60) * 2 * Math.PI
-  const r0 = k % 5 === 0 ? 9.6 : 10.1
-  const r1 = 10.8
-  const x0 = 2 * (cx + Math.sin(a) * r0) - 0.5
-  const y0 = 2 * (cy - Math.cos(a) * r0) - 0.5
-  const x1 = 2 * (cx + Math.sin(a) * r1) - 0.5
-  const y1 = 2 * (cy - Math.cos(a) * r1) - 0.5
-  const steps = Math.max(1, Math.ceil(Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0))))
-  const cells: number[] = []
-  for (let i = 0; i <= steps; i++) cells.push(gaugeCanvas.dotCell(x0 + ((x1 - x0) * i) / steps, y0 + ((y1 - y0) * i) / steps))
-  return Int32Array.from(cells)
-})
-const gaugeInner = Int32Array.from({ length: 160 }, (_, i) => {
-  const a = (i / 160) * 2 * Math.PI
-  return gaugeCanvas.dotCell(2 * (GAUGE_COLS / 2 + Math.sin(a) * 6) - 0.5, 2 * (GAUGE_ROWS - Math.cos(a) * 6) - 0.5)
-})
-let gaugeLabelKey = ''
-
-function paintGauge(t: number, value: number, level: number, center: string, label: string): string {
-  const p = gaugeCanvas
-  const ring = gaugeRing
-  p.clear()
-  if (value !== ring.baseFor) {
-    for (let i = 0; i < ring.frac.length; i++) {
-      const f = ring.frac[i]!
-      ring.base[i] = f <= value ? mixI(P.amberDim, P.amber, 0.4 + 0.6 * f) : P.tealDeep
-    }
-    for (let i = 0; i < ring.edgeFrac.length; i++) {
-      const f = ring.edgeFrac[i]!
-      ring.edgeBase[i] = f <= value ? mixI(P.amberDim, P.amber, 0.4 + 0.6 * f) : P.tealDeep
-    }
-    ring.baseFor = value
-  }
-  const sweep = (t * (0.15 + 0.5 * level)) % 1
-  // How far behind the sweep, as a fading trail.
-  const lit = (frac: number) => {
-    const behind = (sweep - frac + 1) % 1
-    return behind < 0.18 ? step(1 - behind / 0.18) : 0
-  }
-  const amount = 0.25 + 0.5 * level
-  for (let i = 0; i < ring.frac.length; i++) {
-    const glow = lit(ring.frac[i]!)
-    p.px[ring.idx[i]!] = glow === 0 ? ring.base[i]! : mixI(ring.base[i]!, P.white, glow * amount)
-  }
-  for (let i = 0; i < ring.edgeFrac.length; i++) {
-    const glow = lit(ring.edgeFrac[i]!)
-    const cell = ring.edgeCell[i]!
-    p.dots[cell]! |= ring.edgeBits[i]!
-    p.dotColor[cell] = glow === 0 ? ring.edgeBase[i]! : mixI(ring.edgeBase[i]!, P.white, glow * amount)
-  }
-  for (let k = 0; k < 60; k++) {
-    const glow = lit(k / 60)
-    const color = glow > 0 ? mixI(P.teal, P.white, glow * 0.9) : k % 5 === 0 ? P.teal : P.tealDim
-    const cells = gaugeTicks[k]!
-    for (let j = 0; j < cells.length; j++) if (cells[j]! >= 0 && ring.owned[cells[j]! >> 8] === 0) p.lightCell(cells[j]!, color)
-  }
-  // Dashed inner ring that breathes.
-  const ringColor = mixI(P.tealDeep, P.teal, step(wave(t, 2)))
-  for (let i = 0; i < 160; i++) {
-    if (Math.floor((i / 160) * 24 + t * 0.5) % 2 === 1) continue
-    const c = gaugeInner[i]!
-    if (c >= 0 && ring.owned[c >> 8] === 0) p.lightCell(c, ringColor)
-  }
-  const key = `${label}|${center}|${level > 0.5}`
-  if (key !== gaugeLabelKey) {
-    const cx = GAUGE_COLS / 2
-    p.textCp.fill(-1)
-    p.label(Math.floor(cx - label.length / 2), 4, label, P.tealDim)
-    p.label(Math.floor(cx - center.length / 2), 6, center, level > 0.5 ? P.amber : P.cyan)
-    gaugeLabelKey = key
   }
   return p.cells()
 }
@@ -974,9 +906,10 @@ export const register: Register = on => {
     const errors = done.filter(x => x.state === 'ERR').length
     const okRatio = done.length === 0 ? 0 : (done.length - errors) / done.length
     const turnMs = turn.startedAt === null ? 0 : (turn.endedAt ?? now) - turn.startedAt
-    const gaugeCenter = String(tools.length).padStart(2, '0')
-
-    const gaugeCells = track(`${e.requestId}:gauge`, e.requestId, 'gauge', t => paintGauge(t, okRatio, level, gaugeCenter, 'TOOLS'))
+    // Beside the readouts when there is room for a helix of some length, above them otherwise.
+    const isWide = w >= 44
+    const helixCols = isWide ? w - 13 : w
+    const helixCells = track(`${e.requestId}:helix`, e.requestId, 'helix', t => paintHelix(t, helixCols, HELIX_ROWS, okRatio))
     const waveCols = Math.max(10, w - 2)
     const waveCells = track(`${e.requestId}:wave`, e.requestId, 'wave', t => paintWave(t, waveCols, 3, level))
 
@@ -1006,8 +939,7 @@ export const register: Register = on => {
       </Box>
     )
 
-    const gauge = <Raster key="gauge" columns={GAUGE_COLS} rows={GAUGE_ROWS} cells={gaugeCells} />
-    const isWide = w >= GAUGE_COLS + 16
+    const helix = <Raster key="helix" columns={helixCols} rows={HELIX_ROWS} cells={helixCells} />
 
     // SIGNAL PROCESSING table: the latest calls, newest highlighted.
     const tw = Math.max(8, w - 4 - 8 - 6 - 4)
@@ -1029,12 +961,12 @@ export const register: Register = on => {
         {title('CORE')}
         {isWide ? (
           <Box flexDirection="row">
-            {gauge}
+            {helix}
             {readouts}
           </Box>
         ) : (
           <Box flexDirection="column">
-            {gauge}
+            {helix}
             {readouts}
           </Box>
         )}
