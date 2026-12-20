@@ -285,24 +285,63 @@ class Canvas {
 const GAUGE_COLS = 22
 const GAUGE_ROWS = 11
 const gaugeCanvas = new Canvas(GAUGE_COLS, GAUGE_ROWS * 2)
+// The value ring, in two parts: cells it covers whole are two half-block
+// pixels each; cells on its inner and outer edges, which it covers only in
+// part, are braille dots lit where they fall inside it. The edge then curves
+// at braille resolution (2×4 per cell) instead of half-block (1×2).
+const RING_IN = 7
+const RING_OUT = 9.1
 const gaugeRing = (() => {
   const cx = GAUGE_COLS / 2
   const cy = GAUGE_ROWS
+  const inRing = (x: number, y: number) => {
+    const d = Math.hypot(x - cx, y - cy)
+    return d >= RING_IN && d < RING_OUT
+  }
+  const fracAt = (x: number, y: number) => {
+    const f = Math.atan2(x - cx, -(y - cy)) / (2 * Math.PI)
+    return f < 0 ? f + 1 : f
+  }
   const idx: number[] = []
   const frac: number[] = []
-  for (let y = 0; y < gaugeCanvas.h; y++) {
-    for (let x = 0; x < gaugeCanvas.w; x++) {
-      const dx = x + 0.5 - cx
-      const dy = y + 0.5 - cy
-      const d = Math.hypot(dx, dy)
-      if (d < 7 || d >= 9.1) continue
-      let f = Math.atan2(dx, -dy) / (2 * Math.PI)
-      if (f < 0) f += 1
-      idx.push(y * gaugeCanvas.w + x)
-      frac.push(f)
+  const edgeCell: number[] = []
+  const edgeBits: number[] = []
+  const edgeFrac: number[] = []
+  for (let r = 0; r < GAUGE_ROWS; r++) {
+    for (let c = 0; c < GAUGE_COLS; c++) {
+      // The cell's eight braille dots, in half-block pixel units.
+      let bits = 0
+      for (let j = 0; j < 4; j++)
+        for (let i = 0; i < 2; i++) if (inRing(c + 0.25 + 0.5 * i, 2 * r + 0.25 + 0.5 * j)) bits |= BRAILLE_BIT[j]![i]!
+      if (bits === 0xff) {
+        for (const y of [2 * r, 2 * r + 1]) {
+          idx.push(y * GAUGE_COLS + c)
+          frac.push(fracAt(c + 0.5, y + 0.5))
+        }
+      } else if (bits !== 0) {
+        edgeCell.push(r * GAUGE_COLS + c)
+        edgeBits.push(bits)
+        edgeFrac.push(fracAt(c + 0.5, 2 * r + 1))
+      }
     }
   }
-  return { idx: Int32Array.from(idx), frac: Float64Array.from(frac), base: new Int32Array(idx.length), baseFor: NaN }
+  return {
+    idx: Int32Array.from(idx),
+    frac: Float64Array.from(frac),
+    base: new Int32Array(idx.length),
+    edgeCell: Int32Array.from(edgeCell),
+    edgeBits: Uint8Array.from(edgeBits),
+    edgeFrac: Float64Array.from(edgeFrac),
+    edgeBase: new Int32Array(edgeCell.length),
+    // Cells the ring draws, whole or edge: the ticks and inner ring keep out of them, so no cell mixes two colours.
+    owned: (() => {
+      const owned = new Uint8Array(GAUGE_COLS * GAUGE_ROWS)
+      for (const i of idx) owned[Math.floor(i / GAUGE_COLS / 2) * GAUGE_COLS + (i % GAUGE_COLS)] = 1
+      for (const i of edgeCell) owned[i] = 1
+      return owned
+    })(),
+    baseFor: NaN,
+  }
 })()
 // Tick ring: 60 radial ticks, every fifth longer, as lists of dot cells.
 const gaugeTicks = Array.from({ length: 60 }, (_, k) => {
@@ -335,6 +374,10 @@ function paintGauge(t: number, value: number, level: number, center: string, lab
       const f = ring.frac[i]!
       ring.base[i] = f <= value ? mixI(P.amberDim, P.amber, 0.4 + 0.6 * f) : P.tealDeep
     }
+    for (let i = 0; i < ring.edgeFrac.length; i++) {
+      const f = ring.edgeFrac[i]!
+      ring.edgeBase[i] = f <= value ? mixI(P.amberDim, P.amber, 0.4 + 0.6 * f) : P.tealDeep
+    }
     ring.baseFor = value
   }
   const sweep = (t * (0.15 + 0.5 * level)) % 1
@@ -348,17 +391,24 @@ function paintGauge(t: number, value: number, level: number, center: string, lab
     const glow = lit(ring.frac[i]!)
     p.px[ring.idx[i]!] = glow === 0 ? ring.base[i]! : mixI(ring.base[i]!, P.white, glow * amount)
   }
+  for (let i = 0; i < ring.edgeFrac.length; i++) {
+    const glow = lit(ring.edgeFrac[i]!)
+    const cell = ring.edgeCell[i]!
+    p.dots[cell]! |= ring.edgeBits[i]!
+    p.dotColor[cell] = glow === 0 ? ring.edgeBase[i]! : mixI(ring.edgeBase[i]!, P.white, glow * amount)
+  }
   for (let k = 0; k < 60; k++) {
     const glow = lit(k / 60)
     const color = glow > 0 ? mixI(P.teal, P.white, glow * 0.9) : k % 5 === 0 ? P.teal : P.tealDim
     const cells = gaugeTicks[k]!
-    for (let j = 0; j < cells.length; j++) p.lightCell(cells[j]!, color)
+    for (let j = 0; j < cells.length; j++) if (cells[j]! >= 0 && ring.owned[cells[j]! >> 8] === 0) p.lightCell(cells[j]!, color)
   }
   // Dashed inner ring that breathes.
   const ringColor = mixI(P.tealDeep, P.teal, step(wave(t, 2)))
   for (let i = 0; i < 160; i++) {
     if (Math.floor((i / 160) * 24 + t * 0.5) % 2 === 1) continue
-    p.lightCell(gaugeInner[i]!, ringColor)
+    const c = gaugeInner[i]!
+    if (c >= 0 && ring.owned[c >> 8] === 0) p.lightCell(c, ringColor)
   }
   const key = `${label}|${center}|${level > 0.5}`
   if (key !== gaugeLabelKey) {
