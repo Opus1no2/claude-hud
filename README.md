@@ -2,7 +2,7 @@
 
 A Claude Code mod that turns the terminal into a sci-fi heads-up display:
 
-- **SYS.HUD panel**: a live clock and uptime, a turning double helix (its rungs light amber with the success rate), status readouts, a heartbeat trace that blips on each tool call, and a "SIGNAL PROCESSING" table of recent tool calls. It opens by itself on wide terminals; type `/hud` to open it any time.
+- **SYS.HUD panel**: a live clock and uptime, a turning double helix (its rungs light amber with the success rate), status readouts, an activity histogram of the model's output and tool calls, and a "SIGNAL PROCESSING" table of recent tool calls. It opens by itself on wide terminals; type `/hud` to open it any time.
 - **Status strip** above the prompt: activity state, a level meter, the turn timer, tool and error counts.
 - **HUD tables**: markdown tables in Claude's replies are drawn in a teal frame with amber first-column keys.
 - **Spinner**: a teal word with an amber shine sweeping across it.

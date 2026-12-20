@@ -353,103 +353,80 @@ function paintHelix(t: number, cols: number, rows: number, okRatio: number): str
   return p.cells()
 }
 
-// Heartbeat trace in box-drawing lines: a flat line on the middle row that
-// scrolls left on the wall clock, one full blip per tool call (amber while it
-// runs, teal once done, red if it failed) and a small dim beat every
-// TRACE_BEAT_MS while a turn runs between calls. Blips fade as they age. It
-// moves a whole cell at a time, so only the cells under a blip change; once
-// idle with nothing on screen, nothing changes at all.
-const TRACE_ROWS = 3
-const TRACE_SPEED = 6 // columns per second
-const TRACE_BEAT_MS = 1500
-const TRACE_GAP_MS = (5 / TRACE_SPEED) * 1000 // a blip's width in time: closer ones queue up behind it
-type Blip = { at: number; id: string; state: 'RUN' | 'OK' | 'ERR' }
-const blips: Blip[] = []
-const workSpans: { start: number; end: number | null }[] = []
-function traceCall(id: string, now: number) {
-  const last = blips[blips.length - 1]
-  blips.push({ at: last === undefined ? now : Math.max(now, last.at + TRACE_GAP_MS), id, state: 'RUN' })
-  if (blips.length > 200) blips.splice(0, blips.length - 200)
+// Activity histogram in eighth blocks: solid bars that scroll left, one
+// column per HIST_BUCKET_MS of wall clock. A bar is how much the model wrote
+// in that slice (text, thinking and tool input, by character), plus a spike
+// for each tool call, on a fixed log scale so bars never rescale. The column
+// at the right edge is the slice still filling. A call's column wears an
+// amber cap, red if the call failed. Bars move a whole cell at a time and an
+// empty panel is a still baseline, so idle costs nothing.
+const HIST_ROWS = 3
+const HIST_BUCKET_MS = 200
+const HIST_FULL = 300 // characters in one slice that fill the bar
+const HIST_CALL = 120 // what a tool call adds to its slice
+const HIST_KEEP = 512 // slices kept, more than any panel is wide
+const histValue = new Float64Array(HIST_KEEP)
+const histFlag = new Uint8Array(HIST_KEEP) // 1: a call; 2: a failed call
+let histAt = Math.floor(Date.now() / HIST_BUCKET_MS) // the slice now filling
+const histSlot = (bucket: number) => ((bucket % HIST_KEEP) + HIST_KEEP) % HIST_KEEP
+function histAdvance(now: number) {
+  const bucket = Math.floor(now / HIST_BUCKET_MS)
+  if (bucket <= histAt) return
+  // Clear the slots of the slices that began since, all of them if it has been a while.
+  for (let b = Math.max(histAt + 1, bucket - HIST_KEEP + 1); b <= bucket; b++) {
+    histValue[histSlot(b)] = 0
+    histFlag[histSlot(b)] = 0
+  }
+  histAt = bucket
 }
-function traceDone(id: string, state: 'OK' | 'ERR') {
-  const blip = blips.find(b => b.id === id)
-  if (blip !== undefined) blip.state = state
-}
-function traceWork(isWorking: boolean, now: number) {
-  const open = workSpans[workSpans.length - 1]
-  if (isWorking && (open === undefined || open.end !== null)) workSpans.push({ start: now, end: null })
-  if (!isWorking && open !== undefined && open.end === null) open.end = now
-  if (workSpans.length > 50) workSpans.splice(0, workSpans.length - 50)
+function histAdd(chars: number, flag = 0) {
+  histAdvance(Date.now())
+  const slot = histSlot(histAt)
+  histValue[slot]! += chars
+  histFlag[slot]! |= flag
 }
 
-// Full blip, columns 1..4 of it, as [top, middle, bottom]; '' keeps the line.
-const BLIP = [
-  ['╭', '╯', ''],
-  ['╮', '╰', ''],
-  ['', '╮', '╰'],
-  ['', '╭', '╯'],
-]
-// Small beat: up a row and back.
-const BEAT = [
-  ['╭', '╯', ''],
-  ['╮', '╰', ''],
-]
-const traceGrids = new Map<number, { words: Uint32Array; encoded: string; cp: Int32Array; fg: Int32Array }>()
-const TRACE_HEAD = { RUN: P.amber, OK: P.cyan, ERR: num(C.red) } as const
-function paintTrace(cols: number): string {
-  let g = traceGrids.get(cols)
+const EIGHTHS = [0x20, 0x2581, 0x2582, 0x2583, 0x2584, 0x2585, 0x2586, 0x2587, 0x2588]
+// Bar colour by row from the bottom, brightening upward; caps by flag.
+const HIST_ROW_COLOR = Int32Array.from({ length: HIST_ROWS }, (_, r) => mixI(P.tealDim, P.cyan, r / Math.max(1, HIST_ROWS - 1)))
+const HIST_BASE = P.tealDeep
+const HIST_CAP = [0, P.amber, num(C.red), num(C.red)]
+const histGrids = new Map<number, { words: Uint32Array; encoded: string }>()
+function paintHistogram(cols: number): string {
+  let g = histGrids.get(cols)
   if (g === undefined) {
-    const n = cols * TRACE_ROWS
-    g = { words: new Uint32Array(n * 3).fill(0xffffffff), encoded: '', cp: new Int32Array(n), fg: new Int32Array(n) }
-    if (traceGrids.size >= 8) traceGrids.clear()
-    traceGrids.set(cols, g)
+    g = { words: new Uint32Array(cols * HIST_ROWS * 3).fill(0xffffffff), encoded: '' }
+    if (histGrids.size >= 8) histGrids.clear()
+    histGrids.set(cols, g)
   }
-  const { words, cp, fg } = g
-  const now = Date.now()
-  const span = (cols / TRACE_SPEED) * 1000
-  // The column a moment is drawn at: the right edge is now; whole cells only.
-  const colOf = (at: number) => cols - 1 - Math.floor(((now - at) / 1000) * TRACE_SPEED)
-  const fade = (at: number, color: number) =>
-    mixI(P.tealDeep, color, 0.35 + (0.65 * Math.round((1 - Math.min(1, (now - at) / span)) * COLOR_STEPS)) / COLOR_STEPS)
-  cp.fill(0x20)
-  for (let c = 0; c < cols; c++) {
-    cp[cols + c] = 0x2500
-    fg[cols + c] = P.tealDim
-  }
-  const stamp = (start: number, shape: string[][], color: number) => {
-    for (let i = 0; i < shape.length; i++) {
-      const c = start + 1 + i
-      if (c < 0 || c >= cols) continue
-      for (let r = 0; r < TRACE_ROWS; r++) {
-        const ch = shape[i]![r]!
-        if (ch === '') continue
-        cp[r * cols + c] = ch.codePointAt(0)!
-        fg[r * cols + c] = color
-      }
-    }
-  }
-  // Beats first, where no call's blip is near, so a call draws over them.
-  for (const s of workSpans) {
-    const end = s.end ?? now
-    if (end < now - span) continue
-    for (let at = Math.ceil(Math.max(s.start, now - span) / TRACE_BEAT_MS) * TRACE_BEAT_MS; at <= end; at += TRACE_BEAT_MS) {
-      if (blips.some(b => Math.abs(b.at - at) < TRACE_GAP_MS)) continue
-      stamp(colOf(at), BEAT, fade(at, P.tealDim))
-    }
-  }
-  for (const b of blips) {
-    if (b.at > now || b.at < now - span - 1000) continue
-    stamp(colOf(b.at), BLIP, fade(b.at, TRACE_HEAD[b.state]))
-  }
+  const { words } = g
+  histAdvance(Date.now())
+  const levels = HIST_ROWS * 8
   let changed = false
-  for (let i = 0; i < cols * TRACE_ROWS; i++) {
-    const j = i * 3
-    const color = cp[i] === 0x20 ? DEFAULT : fg[i]!
-    if (words[j] !== cp[i] || words[j + 1] !== color) {
-      words[j] = cp[i]!
-      words[j + 1] = color
-      words[j + 2] = DEFAULT
-      changed = true
+  for (let c = 0; c < cols; c++) {
+    const slot = histSlot(histAt - (cols - 1 - c))
+    const v = histValue[slot]!
+    const flag = histFlag[slot]!
+    const units = v <= 0 ? 0 : Math.max(1, Math.round((Math.log1p(v) / Math.log1p(HIST_FULL)) * levels))
+    const height = Math.min(levels, units)
+    const topRow = height === 0 ? -1 : Math.floor((height - 1) / 8) // from the bottom
+    for (let r = 0; r < HIST_ROWS; r++) {
+      const fromBottom = HIST_ROWS - 1 - r
+      const fill = Math.max(0, Math.min(8, height - fromBottom * 8))
+      let cp = EIGHTHS[fill]!
+      let fg = fill === 0 ? DEFAULT : HIST_ROW_COLOR[fromBottom]!
+      if (fill > 0 && fromBottom === topRow && flag !== 0) fg = HIST_CAP[flag]!
+      if (height === 0 && fromBottom === 0) {
+        cp = 0x2581
+        fg = HIST_BASE
+      }
+      const j = (r * cols + c) * 3
+      if (words[j] !== cp || words[j + 1] !== fg) {
+        words[j] = cp
+        words[j + 1] = fg
+        words[j + 2] = DEFAULT
+        changed = true
+      }
     }
   }
   if (changed) g.encoded = base64(new Uint8Array(words.buffer))
@@ -773,7 +750,6 @@ export const register: Register = on => {
   on('prompt.submit', async ($, e, next) => {
     isWorkingNow = true
     tickBusy = true
-    traceWork(true, Date.now())
     runFrames($, FRAME_MS)
     await update($, workingAtom, () => true)
     turnClock?.cancel()
@@ -788,7 +764,6 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     isWorkingNow = false
     tickBusy = false
-    traceWork(false, Date.now())
     await update($, workingAtom, () => false)
     turnClock?.cancel()
     turnClock = undefined
@@ -802,19 +777,31 @@ export const register: Register = on => {
     const started = Date.now()
     const entry: ToolEntry = { id: e.tool_use_id, tool: e.tool, target: targetOf(e), ms: null, state: 'RUN', at: started }
     running.add(entry.id)
-    traceCall(entry.id, started)
+    histAdd(HIST_CALL, 1)
     await update($, toolsAtom, list => [...list, entry].slice(-50)).catch(() => undefined)
     const ran = await next(e)
     const failed = ran.deny !== undefined || ran.isError === true
     finished.set(entry.id, { ms: Date.now() - started, state: failed ? 'ERR' : 'OK' })
     running.delete(entry.id)
-    traceDone(entry.id, failed ? 'ERR' : 'OK')
+    if (failed) histAdd(0, 2)
     if (finished.size > 2000) finished.delete(finished.keys().next().value as string)
     await update($, toolsAtom, list =>
       list.map(one => (one.id === entry.id ? { ...one, ms: Date.now() - started, state: failed ? 'ERR' : 'OK' } : one)),
     ).catch(() => undefined)
     return ran
   }).catch(($, e, next) => (next.called ? undefined : next(e)))
+
+  // The model's response as it streams, counted for the activity histogram. Every chunk is passed on as it
+  // came, and the result beneath is returned as it came: a `for await` alone would drop it.
+  on('turn.step', async function* ($, e, next) {
+    const stream = next(e)
+    for await (const chunk of stream) {
+      if (chunk.kind === 'text' || chunk.kind === 'thinking') histAdd(chunk.text.length)
+      else if (chunk.kind === 'input') histAdd(chunk.json.length)
+      yield chunk
+    }
+    return await stream.result
+  })
 
   // The engine measures context, limits, cost and the cache after each response: the panel follows.
   on('session.measure', async ($, e, next) => {
@@ -980,8 +967,8 @@ export const register: Register = on => {
     const isWide = w >= 44
     const helixCols = isWide ? w - 13 : w
     const helixCells = track(`${e.requestId}:helix`, e.requestId, 'helix', t => paintHelix(t, helixCols, HELIX_ROWS, okRatio))
-    const traceCols = Math.max(10, w - 2)
-    const traceCells = track(`${e.requestId}:trace`, e.requestId, 'trace', () => paintTrace(traceCols))
+    const histCols = Math.max(10, w - 2)
+    const histCells = track(`${e.requestId}:activity`, e.requestId, 'activity', () => paintHistogram(histCols))
 
     const title = (label: string, right = '') => (
       <Box flexDirection="row" width={w}>
@@ -1042,7 +1029,7 @@ export const register: Register = on => {
         )}
         {title('SIGNAL', isWorking ? 'RX ▲' : 'IDLE')}
         <Box paddingLeft={1}>
-          <Raster key="trace" columns={traceCols} rows={TRACE_ROWS} cells={traceCells} />
+          <Raster key="activity" columns={histCols} rows={HIST_ROWS} cells={histCells} />
         </Box>
         {title('SIGNAL PROCESSING', `${tools.length} EVT`)}
         <Text color={C.tealDim} bold> {head}</Text>

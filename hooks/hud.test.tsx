@@ -11,7 +11,7 @@ test('a reply with a table draws a HUD table', async $ => {
   await ui.unmount()
 })
 
-test('the panel draws its helix and heartbeat trace rasters', async $ => {
+test('the panel draws its helix and activity histogram rasters', async $ => {
   const ui = await $.ui.mount({
     ...T, component: 'Pane', requestId: 'hud',
     props: { title: 'SYS.HUD', isFocused: false, bodyColumns: 48, placement: 'dock' } as never,
@@ -21,7 +21,7 @@ test('the panel draws its helix and heartbeat trace rasters', async $ => {
   // Beside the readouts at 48 columns: 35 x 8 cells, 12 bytes each, base64.
   expect((helix?.props as { columns: number }).columns).toBe(35)
   expect((helix?.props as { cells: string }).cells.length).toBe(Math.ceil((35 * 8 * 12) / 3) * 4)
-  expect(await ui.find({ type: 'Raster', key: 'trace' })).toBeDefined()
+  expect(await ui.find({ type: 'Raster', key: 'activity' })).toBeDefined()
   await ui.unmount()
 })
 
@@ -118,4 +118,22 @@ test('the desktop panel shows the model, branch, context, limits, cost and live 
   expect(await pane.find({ type: 'Svg', alt: 'Context 62% used' } as never)).toBeDefined()
   expect(await pane.find({ type: 'Text', text: /Perf analysis/ })).toBeDefined()
   await pane.unmount()
+})
+
+test('the activity counter passes the model stream through unchanged', async ($, on) => {
+  const chunks = [
+    { kind: 'text', index: 0, text: 'Hello, ' },
+    { kind: 'text', index: 0, text: 'world.' },
+  ] as const
+  const result = { turnId: 't1', index: 0, answer: 'Hello, world.', toolUses: [], stopReason: 'end_turn', usage: null } as const
+  on('turn.step', async function* () {
+    for (const c of chunks) yield c
+    return result
+  })
+  const stream = $.turn.step({ turnId: 't1', index: 0, model: 'test', messageCount: 1 } as never)
+  const seen: unknown[] = []
+  let step = await stream.next()
+  for (; step.done !== true; step = await stream.next()) seen.push(step.value)
+  expect(seen).toEqual([...chunks])
+  expect(step.value).toEqual(result)
 })
